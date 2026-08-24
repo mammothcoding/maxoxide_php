@@ -2,114 +2,13 @@
 
 declare(strict_types=1);
 
-namespace Maxoxide {
-
-    final class BotRequestStub
-    {
-        /** @var array<string, array<string, mixed>> */
-        public static array $handles = [];
-        /** @var array<int, array<string, mixed>> */
-        public static array $responseQueue = [];
-
-        public static function reset(): void
-        {
-            self::$handles = [];
-            self::$responseQueue = [];
-        }
-
-        public static function queueResponse(array $response): void
-        {
-            self::$responseQueue[] = $response;
-        }
-
-        /** @return array<string, mixed> */
-        public static function lastHandle(): array
-        {
-            $lastKey = array_key_last(self::$handles);
-            if ($lastKey === null) {
-                throw new \RuntimeException('No stubbed cURL handles were recorded');
-            }
-
-            return self::$handles[$lastKey];
-        }
-    }
-
-    function curl_init($url = null)
-    {
-        if (BotRequestStub::$responseQueue === []) {
-            return \curl_init($url);
-        }
-
-        $handleId = 'stub-' . (string) (count(BotRequestStub::$handles) + 1);
-        $response = array_shift(BotRequestStub::$responseQueue);
-        if (!is_array($response)) {
-            throw new \RuntimeException('No queued stub response for cURL request');
-        }
-
-        BotRequestStub::$handles[$handleId] = [
-            'url' => $url,
-            'options' => [],
-            'response' => $response,
-        ];
-
-        return $handleId;
-    }
-
-    function curl_setopt($ch, $option, $value): bool
-    {
-        if (is_string($ch) && isset(BotRequestStub::$handles[$ch])) {
-            BotRequestStub::$handles[$ch]['options'][$option] = $value;
-            return true;
-        }
-
-        return \curl_setopt($ch, $option, $value);
-    }
-
-    function curl_exec($ch)
-    {
-        if (is_string($ch) && isset(BotRequestStub::$handles[$ch])) {
-            return BotRequestStub::$handles[$ch]['response']['raw'];
-        }
-
-        return \curl_exec($ch);
-    }
-
-    function curl_getinfo($ch, $option = 0)
-    {
-        if (is_string($ch) && isset(BotRequestStub::$handles[$ch]) && $option === CURLINFO_HTTP_CODE) {
-            return BotRequestStub::$handles[$ch]['response']['status'];
-        }
-
-        return \curl_getinfo($ch, $option);
-    }
-
-    function curl_error($ch): string
-    {
-        if (is_string($ch) && isset(BotRequestStub::$handles[$ch])) {
-            return (string) (BotRequestStub::$handles[$ch]['response']['error'] ?? '');
-        }
-
-        return \curl_error($ch);
-    }
-
-    function curl_close($ch): void
-    {
-        if (is_string($ch) && isset(BotRequestStub::$handles[$ch])) {
-            return;
-        }
-
-        \curl_close($ch);
-    }
-}
-
 namespace Maxoxide\Tests {
 
     use Maxoxide\Bot;
     use Maxoxide\BotRequestStub;
     use Maxoxide\ChatAdmin;
     use Maxoxide\ChatAdminPermission;
-    use Maxoxide\EditMyInfoBody;
-    use Maxoxide\MaxException;
+    use Maxoxide\ApiException;
     use Maxoxide\NewAttachment;
     use Maxoxide\NewMessageBody;
     use Maxoxide\RemoveMemberOptions;
@@ -292,8 +191,8 @@ namespace Maxoxide\Tests {
             try {
                 $bot->getChatByLink('@missing');
                 $this->fail('Expected MaxException');
-            } catch (MaxException $e) {
-                $this->assertSame(404, $e->getApiCode());
+            } catch (ApiException $e) {
+                $this->assertSame(404, $e->getStatus());
                 $this->assertStringContainsString('Tried variants: @missing, missing', $e->getMessage());
             }
         }
@@ -390,34 +289,6 @@ namespace Maxoxide\Tests {
                         ],
                     ],
                 ]),
-                (string) $request['options'][CURLOPT_POSTFIELDS]
-            );
-        }
-
-        public function testEditMyInfoSendsPatchMe(): void
-        {
-            BotRequestStub::queueResponse([
-                'raw' => $this->json([
-                    'user_id' => 1,
-                    'first_name' => 'Max Bot',
-                    'description' => 'Updated profile',
-                ]),
-                'status' => 200,
-            ]);
-
-            $body = new EditMyInfoBody();
-            $body->firstName = 'Max Bot';
-            $body->description = 'Updated profile';
-
-            $bot = new Bot('secret-token');
-            $user = $bot->editMyInfo($body);
-
-            $this->assertSame('Max Bot', $user->firstName);
-            $request = BotRequestStub::lastHandle();
-            $this->assertSame('https://platform-api2.max.ru/me', $request['url']);
-            $this->assertSame('PATCH', $request['options'][CURLOPT_CUSTOMREQUEST]);
-            $this->assertJsonStringEqualsJsonString(
-                $this->json(['first_name' => 'Max Bot', 'description' => 'Updated profile']),
                 (string) $request['options'][CURLOPT_POSTFIELDS]
             );
         }

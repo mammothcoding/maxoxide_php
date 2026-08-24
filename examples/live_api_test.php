@@ -6,7 +6,8 @@
  * Run:
  *   php examples/live_api_test.php
  *
- * At startup it prompts for language, bot token and optional settings.
+ * At startup it reads MAX_BOT_TOKEN / MAX_WEBHOOK_SECRET when available,
+ * then prompts for language and any missing or optional settings.
  * Then it walks through all API methods, recording PASS / FAIL / SKIP for each.
  */
 
@@ -26,6 +27,7 @@ if (file_exists($autoload)) {
 }
 
 use Maxoxide\AnswerCallbackBody;
+use Maxoxide\ApiException;
 use Maxoxide\Bot;
 use Maxoxide\BotCommand;
 use Maxoxide\Button;
@@ -102,7 +104,7 @@ function promptOptionalInt(string $lang, string $label): ?int
         if ($value === '') {
             return null;
         }
-        if (ctype_digit(ltrim($value, '-')) && is_numeric($value)) {
+        if (preg_match('/^-?[0-9]+$/D', $value) === 1) {
             return (int) $value;
         }
         echo tr($lang, 'Expected an integer chat_id/user_id.', 'Ожидался целочисленный chat_id/user_id.') . "\n";
@@ -215,6 +217,12 @@ class Report
         foreach ($this->records as $r) {
             echo "[{$r['outcome']}] {$r['name']}: {$r['detail']}\n";
         }
+    }
+
+    /** Return whether at least one live check failed. */
+    public function hasFailures(): bool
+    {
+        return count(array_filter($this->records, fn($record) => $record['outcome'] === 'FAIL')) > 0;
     }
 }
 
@@ -807,7 +815,9 @@ function extractVideoToken($message): ?string
 
 function isChatLinkNotFoundError(MaxException $e): bool
 {
-    return $e->getApiCode() === 404 && strpos($e->getMessage(), 'Chat not found by link') !== false;
+    return $e instanceof ApiException
+        && $e->getStatus() === 404
+        && strpos($e->getMessage(), 'Chat not found by link') !== false;
 }
 
 function tlsTrustHint(\Throwable $e, string $lang): ?string
@@ -822,8 +832,8 @@ function tlsTrustHint(\Throwable $e, string $lang): ?string
     if ($isTlsTrustError) {
         $hint = tr(
             $lang,
-            'TLS trust failed. maxoxide-php tries to download Russian Trusted Root CA automatically and falls back to the embedded copy; if this still fails, check proxy/TLS interception or install Russian Trusted Root CA in the system trust store.',
-            'TLS trust не прошёл. maxoxide-php автоматически скачивает Russian Trusted Root CA и fallback-ом использует встроенную копию; если ошибка осталась, проверьте proxy/TLS interception или установите Russian Trusted Root CA в системное хранилище.'
+            'TLS trust failed. maxoxide-php deterministically merges system roots with its embedded Russian Trusted Root CA; check proxy/TLS interception or configure an additional CA file.',
+            'TLS trust не прошёл. maxoxide-php детерминированно объединяет системные корни со встроенным Russian Trusted Root CA; проверьте proxy/TLS interception или настройте дополнительный CA file.'
         );
     }
 
@@ -1001,8 +1011,18 @@ function prepareUploadFile(?string $path): string
     if ($path !== null) {
         return $path;
     }
-    $tmp = sys_get_temp_dir() . '/maxoxide-live-upload.txt';
-    file_put_contents($tmp, "maxoxide live upload_file payload\n");
+
+    $tmp = tempnam(sys_get_temp_dir(), 'maxoxide-live-upload-');
+    if ($tmp === false || file_put_contents($tmp, "maxoxide live upload_file payload\n") === false) {
+        if (is_string($tmp)) {
+            @unlink($tmp);
+        }
+        throw new RuntimeException('Failed to create a temporary upload file');
+    }
+    register_shutdown_function(static function () use ($tmp): void {
+        @unlink($tmp);
+    });
+
     return $tmp;
 }
 
@@ -1197,9 +1217,18 @@ function runGetChatByLinkProbe(Harness $harness, Report $report, string $lang, s
 function promptConfig(string $lang): array
 {
     printSection(tr($lang, 'Configuration', 'Конфигурация'));
-    echo tr($lang, 'Secrets entered here are echoed in the terminal.', 'Секреты, введённые здесь, будут отображаться в терминале.') . "\n";
     $transport = promptTransport($lang);
-    $token = promptRequired($lang, tr($lang, 'Bot token', 'Токен бота'));
+    $token = getenv('MAX_BOT_TOKEN');
+    if ($token === false || $token === '') {
+        echo tr(
+            $lang,
+            'MAX_BOT_TOKEN is not set. The token entered below will be visible in the terminal.',
+            'MAX_BOT_TOKEN не задан. Введённый ниже токен будет виден в терминале.'
+        ) . "\n";
+        $token = promptRequired($lang, tr($lang, 'Bot token', 'Токен бота'));
+    } else {
+        echo tr($lang, 'Bot token loaded from MAX_BOT_TOKEN.', 'Токен бота загружен из MAX_BOT_TOKEN.') . "\n";
+    }
     $botLink = promptOptional(tr($lang, 'Bot URL for the tester (optional)', 'URL бота для тестера (необязательно)'));
     $channelLink = promptOptional(tr(
         $lang,
@@ -1216,11 +1245,20 @@ function promptConfig(string $lang): array
             'Webhook URL для проверки subscribe/unsubscribe (необязательно; активные subscriptions восстанавливаются из get_subscriptions)'
         );
     $webhookUrl = promptOptional($webhookUrlLabel);
-    $webhookSecret = promptOptional(tr(
-        $lang,
-        'Webhook secret for webhook mode and restoring temporarily disabled subscriptions (optional)',
-        'Webhook secret для webhook-режима и восстановления временно отключённых subscriptions (необязательно)'
-    ));
+    $webhookSecret = getenv('MAX_WEBHOOK_SECRET');
+    if ($webhookSecret === false || $webhookSecret === '') {
+        $webhookSecret = promptOptional(tr(
+            $lang,
+            'Webhook secret for webhook mode and restoring temporarily disabled subscriptions (optional; visible while typing)',
+            'Webhook secret для webhook-режима и восстановления временно отключённых subscriptions (необязательно; виден при вводе)'
+        ));
+    } else {
+        echo tr(
+            $lang,
+            'Webhook secret loaded from MAX_WEBHOOK_SECRET.',
+            'Webhook secret загружен из MAX_WEBHOOK_SECRET.'
+        ) . "\n";
+    }
     $webhookListenAddr = null;
     $webhookRegister = false;
     if ($transport === TRANSPORT_WEBHOOK) {
@@ -1521,7 +1559,7 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
             'Проверить callback-кнопку сейчас? Введите `y`, чтобы ждать нажатие, иначе шаг будет пропущен.'
         ), false)) {
             $callbackUpdate = $harness->waitCase($report, 'manual.callback_click',
-                sprintf(tr($lang, 'Press `%s` in Max.', 'Нажмите `%s` в Max.'), $callbackBtnText),
+                tr($lang, "Press `{$callbackBtnText}` in Max.", "Нажмите `{$callbackBtnText}` в Max."),
                 MANUAL_WAIT_SECS,
                 fn(Update $u) => $u->type === 'message_callback'
                     && $u->callback !== null
@@ -1546,7 +1584,7 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
             'Проверить message-кнопку сейчас? Введите `y`, чтобы ждать сгенерированное сообщение, иначе шаг будет пропущен.'
         ), false)) {
             $harness->waitCase($report, 'manual.message_button',
-                sprintf(tr($lang, 'Press `%s` in Max.', 'Нажмите `%s` в Max.'), $msgBtnText),
+                tr($lang, "Press `{$msgBtnText}` in Max.", "Нажмите `{$msgBtnText}` в Max."),
                 MANUAL_WAIT_SECS,
                 fn(Update $u) => $u->type === 'message_created'
                     && $u->message !== null
@@ -1563,7 +1601,7 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
             'Проверить кнопку запроса контакта сейчас? Введите `y`, чтобы ждать отправку контакта, иначе шаг будет пропущен.'
         ), false)) {
             $contactUpdate = $harness->waitCase($report, 'manual.contact_share',
-                sprintf(tr($lang, 'Press `%s` in Max.', 'Нажмите `%s` в Max.'), $contactBtnText),
+                tr($lang, "Press `{$contactBtnText}` in Max.", "Нажмите `{$contactBtnText}` в Max."),
                 MANUAL_WAIT_SECS,
                 fn(Update $u) => $u->type === 'message_created'
                     && $u->message !== null
@@ -1610,7 +1648,7 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
             'Проверить кнопку запроса геопозиции сейчас? Введите `y`, чтобы ждать геопозицию или fallback-карточку карты, иначе шаг будет пропущен.'
         ), false)) {
             $locationUpdate = $harness->waitCase($report, 'manual.location_share',
-                sprintf(tr($lang, 'Press `%s` in Max.', 'Нажмите `%s` в Max.'), $locationBtnText),
+                tr($lang, "Press `{$locationBtnText}` in Max.", "Нажмите `{$locationBtnText}` в Max."),
                 MANUAL_WAIT_SECS,
                 fn(Update $u) => $u->type === 'message_created'
                     && $u->message !== null
@@ -1908,41 +1946,42 @@ function runWebhookPhase(Harness $harness, Report $report, array $cfg): void
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-function runCommandsPhase(Harness $harness, Report $report, string $lang): void
+/** @param BotCommand[] $previousCommands */
+function runCommandsPhase(Harness $harness, Report $report, string $lang, array $previousCommands): void
 {
     printSection(tr($lang, 'Commands', 'Команды'));
 
     if (!confirm($lang, tr($lang,
-        'Probe experimental bot.set_my_commands? The public MAX REST API does not currently document a write endpoint and may return 404. This also changes the bot command menu and is not restored automatically. Type `y` to proceed.',
-        'Проверить экспериментальный bot.set_my_commands? Публичный REST API MAX сейчас не документирует write-эндпоинт и может вернуть 404. Также это изменит меню команд бота и автоматически не откатывается. Введите `y`, чтобы продолжить.'
+        'Temporarily replace the bot command menu through PATCH /me/commands? The captured menu will be restored immediately afterward. Type `y` to proceed.',
+        'Временно заменить меню команд бота через PATCH /me/commands? Сохранённое меню будет восстановлено сразу после проверки. Введите `y`, чтобы продолжить.'
     ), false)) {
-        $report->skip('bot.set_my_commands', tr($lang, 'tester did not confirm probing the experimental command-menu endpoint', 'тестер не подтвердил проверку экспериментального эндпоинта меню команд'));
+        $report->skipMany(
+            ['bot.set_my_commands', 'bot.set_my_commands(restore)'],
+            tr($lang, 'tester did not confirm changing the command menu', 'тестер не подтвердил изменение меню команд')
+        );
         return;
     }
 
-    $harness->pause();
-    printCase('bot.set_my_commands');
-    try {
+    $changed = $harness->apiCase($report, 'bot.set_my_commands', static function (Bot $bot) {
         $commands = [
             new BotCommand('live', 'Run the live API test'),
             new BotCommand('group_live', 'Trigger the group phase'),
         ];
-        $harness->bot->setMyCommands($commands);
-        $report->pass('bot.set_my_commands', tr($lang, 'ok', 'ok'));
-        echo "   PASS\n";
-    } catch (MaxException $e) {
-        $msg = $e->getMessage();
-        if (strpos($msg, '/me/commands') !== false && strpos($msg, '404') !== false) {
-            $detail = tr($lang,
-                'public MAX API does not currently expose POST /me/commands; treating this as a platform gap',
-                'публичный MAX API сейчас не предоставляет POST /me/commands; шаг помечен как платформенное ограничение'
-            );
-            $report->skip('bot.set_my_commands', $detail);
-            echo "   SKIP: {$detail}\n";
-        } else {
-            $report->fail('bot.set_my_commands', $msg);
-            echo "   FAIL: {$msg}\n";
-        }
+
+        return $bot->setMyCommands($commands);
+    }) !== null;
+
+    if ($changed) {
+        $harness->apiCase(
+            $report,
+            'bot.set_my_commands(restore)',
+            static fn(Bot $bot) => $bot->setMyCommands($previousCommands)
+        );
+    } else {
+        $report->skip(
+            'bot.set_my_commands(restore)',
+            tr($lang, 'temporary command menu was not applied', 'временное меню команд не было применено')
+        );
     }
 }
 
@@ -2393,7 +2432,7 @@ if ($cfg['transport'] === TRANSPORT_LONG_POLLING) {
     $report->skip('bot.subscribe', $reason);
     $report->skip('bot.unsubscribe', $reason);
 }
-runCommandsPhase($harness, $report, $lang);
+runCommandsPhase($harness, $report, $lang, $me->commands ?? []);
 runGroupPhase($harness, $report, $cfg, $privateState['user_id']);
 if ($privateState['chat_id'] !== null) {
     runOptionalDialogEventsPhase($harness, $report, $cfg, $privateState['chat_id']);
@@ -2402,3 +2441,4 @@ if ($privateState['chat_id'] !== null) {
 restoreDisabledWebhooks($harness, $report, $cfg, $disabledWebhookSubscriptions);
 
 $report->printSummary($lang);
+exit($report->hasFailures() ? 1 : 0);

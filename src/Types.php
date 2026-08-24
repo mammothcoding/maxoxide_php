@@ -33,14 +33,6 @@ class MessageFormat
     public const HTML = 'html';
 }
 
-/** Visual style values for inline buttons. */
-class ButtonIntent
-{
-    public const DEFAULT = 'default';
-    public const POSITIVE = 'positive';
-    public const NEGATIVE = 'negative';
-}
-
 /** Link type values for outgoing message links. */
 class LinkType
 {
@@ -80,6 +72,7 @@ class ChatAdminPermission
     public const DELETE_MESSAGE = 'delete_message';
     public const EDIT = 'edit';
     public const DELETE = 'delete';
+    public const VIEW_STATS = 'view_stats';
 }
 
 /** Sender action values for POST /chats/{chatId}/actions. */
@@ -134,9 +127,12 @@ class User
     /** Parse a MAX user object, accepting both current first_name and legacy name fields. */
     public static function fromArray(array $d): self
     {
-        $firstName = isset($d['first_name']) ? (string) $d['first_name'] : (string) ($d['name'] ?? '');
+        if (!array_key_exists('user_id', $d) || (!array_key_exists('first_name', $d) && !array_key_exists('name', $d))) {
+            throw new InvalidResponseException('User is missing user_id or first_name');
+        }
+        $firstName = isset($d['first_name']) ? (string) $d['first_name'] : (string) $d['name'];
         $u = new self(
-            (int) ($d['user_id'] ?? 0),
+            (int) $d['user_id'],
             $firstName,
             isset($d['last_name']) ? (string) $d['last_name'] : null
         );
@@ -166,6 +162,68 @@ class User
     }
 }
 
+/** Information about the current bot returned by GET /me. */
+class BotInfo
+{
+    public int $userId;
+    public string $firstName;
+    public ?string $lastName = null;
+    public ?string $username = null;
+    public bool $isBot;
+    public ?int $lastActivityTime = null;
+    public ?string $description = null;
+    public ?string $avatarUrl = null;
+    public ?string $fullAvatarUrl = null;
+    /** @var BotCommand[]|null */
+    public ?array $commands = null;
+
+    /** Create required bot identity fields. */
+    public function __construct(int $userId, string $firstName, bool $isBot)
+    {
+        $this->userId = $userId;
+        $this->firstName = $firstName;
+        $this->isBot = $isBot;
+    }
+
+    /** Parse current-bot information, accepting the legacy name field. */
+    public static function fromArray(array $data): self
+    {
+        if (!array_key_exists('user_id', $data) || !array_key_exists('is_bot', $data)) {
+            throw new InvalidResponseException('Bot info is missing user_id or is_bot');
+        }
+        $firstName = isset($data['first_name'])
+            ? (string) $data['first_name']
+            : (isset($data['name']) ? (string) $data['name'] : '');
+        if ($firstName === '') {
+            throw new InvalidResponseException('Bot info is missing first_name');
+        }
+
+        $bot = new self((int) $data['user_id'], $firstName, (bool) $data['is_bot']);
+        $bot->lastName = isset($data['last_name']) ? (string) $data['last_name'] : null;
+        $bot->username = isset($data['username']) ? (string) $data['username'] : null;
+        $bot->lastActivityTime = isset($data['last_activity_time']) ? (int) $data['last_activity_time'] : null;
+        $bot->description = isset($data['description']) ? (string) $data['description'] : null;
+        $bot->avatarUrl = isset($data['avatar_url']) ? (string) $data['avatar_url'] : null;
+        $bot->fullAvatarUrl = isset($data['full_avatar_url']) ? (string) $data['full_avatar_url'] : null;
+        $bot->commands = isset($data['commands']) && is_array($data['commands'])
+            ? array_map(static fn(array $command): BotCommand => BotCommand::fromArray($command), $data['commands'])
+            : null;
+
+        return $bot;
+    }
+
+    /** Return a user-facing display name. */
+    public function displayName(): string
+    {
+        $displayName = $this->firstName;
+        if ($this->lastName !== null && $this->lastName !== '') {
+            $displayName .= ' ' . $this->lastName;
+        }
+
+        return $displayName;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------
@@ -183,7 +241,11 @@ class Image
     /** Parse an image object from a MAX response. */
     public static function fromArray(array $d): self
     {
-        return new self((string) ($d['url'] ?? ''));
+        if (!array_key_exists('url', $d)) {
+            throw new InvalidResponseException('Image is missing url');
+        }
+
+        return new self((string) $d['url']);
     }
 }
 
@@ -238,7 +300,11 @@ class Chat
     /** Parse a chat object from a MAX response. */
     public static function fromArray(array $d): self
     {
-        $c = new self((int) ($d['chat_id'] ?? 0), (string) ($d['type'] ?? ChatType::CHAT));
+        if (!array_key_exists('chat_id', $d) || !array_key_exists('type', $d)) {
+            throw new InvalidResponseException('Chat is missing chat_id or type');
+        }
+
+        $c = new self((int) $d['chat_id'], (string) $d['type']);
         $c->status = isset($d['status']) ? (string) $d['status'] : null;
         $c->title = isset($d['title']) ? (string) $d['title'] : null;
         $c->icon = isset($d['icon']) && is_array($d['icon']) ? Image::fromArray($d['icon']) : null;
@@ -268,30 +334,6 @@ class Chat
     }
 }
 
-/** Response from GET /chats. */
-class ChatList
-{
-    /** @var Chat[] */
-    public array $chats;
-    public ?int $marker;
-
-    /** @param Chat[] $chats */
-    public function __construct(array $chats, ?int $marker = null)
-    {
-        $this->chats = $chats;
-        $this->marker = $marker;
-    }
-
-    /** Parse a chat list response. */
-    public static function fromArray(array $d): self
-    {
-        return new self(
-            array_map(static fn(array $c) => Chat::fromArray($c), $d['chats'] ?? []),
-            isset($d['marker']) ? (int) $d['marker'] : null
-        );
-    }
-}
-
 /** Body for PATCH /chats/{chatId}. */
 class EditChatBody
 {
@@ -311,44 +353,6 @@ class EditChatBody
             'pin' => $this->pin,
             'notify' => $this->notify,
         ], static fn($v) => $v !== null);
-    }
-}
-
-/** Body for PATCH /me. */
-class EditMyInfoBody
-{
-    public ?string $firstName = null;
-    public ?string $lastName = null;
-    public ?string $name = null;
-    public ?string $description = null;
-    /** @var BotCommand[]|null */
-    public ?array $commands = null;
-    public ?ImageAttachmentPayload $photo = null;
-
-    /** Serialize this body for the MAX API. */
-    public function toArray(): array
-    {
-        $d = [];
-        if ($this->firstName !== null) {
-            $d['first_name'] = $this->firstName;
-        }
-        if ($this->lastName !== null) {
-            $d['last_name'] = $this->lastName;
-        }
-        if ($this->name !== null) {
-            $d['name'] = $this->name;
-        }
-        if ($this->description !== null) {
-            $d['description'] = $this->description;
-        }
-        if ($this->commands !== null) {
-            $d['commands'] = array_map(static fn(BotCommand $command) => $command->toArray(), $this->commands);
-        }
-        if ($this->photo !== null) {
-            $d['photo'] = $this->photo->toArray();
-        }
-
-        return $d;
     }
 }
 
@@ -389,9 +393,12 @@ class ChatMember
     /** Parse a chat member, accepting current first_name and legacy name fields. */
     public static function fromArray(array $d): self
     {
-        $firstName = isset($d['first_name']) ? (string) $d['first_name'] : (string) ($d['name'] ?? '');
+        if (!array_key_exists('user_id', $d) || (!array_key_exists('first_name', $d) && !array_key_exists('name', $d))) {
+            throw new InvalidResponseException('Chat member is missing user_id or first_name');
+        }
+        $firstName = isset($d['first_name']) ? (string) $d['first_name'] : (string) $d['name'];
         $m = new self(
-            (int) ($d['user_id'] ?? 0),
+            (int) $d['user_id'],
             $firstName,
             isset($d['last_name']) ? (string) $d['last_name'] : null
         );
@@ -441,8 +448,12 @@ class ChatMembersList
     /** Parse a chat members list response. */
     public static function fromArray(array $d): self
     {
+        if (!isset($d['members']) || !is_array($d['members'])) {
+            throw new InvalidResponseException('Chat member list is missing members');
+        }
+
         return new self(
-            array_map(static fn(array $m) => ChatMember::fromArray($m), $d['members'] ?? []),
+            array_map(static fn(array $m): ChatMember => ChatMember::fromArray($m), $d['members']),
             isset($d['marker']) ? (int) $d['marker'] : null
         );
     }
@@ -493,6 +504,7 @@ class Recipient
     public int $chatId;
     public string $chatType;
     public ?int $userId;
+    public ?string $postId = null;
 
     public function __construct(int $chatId, string $chatType, ?int $userId = null)
     {
@@ -504,11 +516,18 @@ class Recipient
     /** Parse recipient metadata from a MAX message. */
     public static function fromArray(array $d): self
     {
-        return new self(
-            (int) ($d['chat_id'] ?? 0),
-            (string) ($d['chat_type'] ?? ChatType::CHAT),
+        if (!array_key_exists('chat_id', $d) || !array_key_exists('chat_type', $d)) {
+            throw new InvalidResponseException('Recipient is missing chat_id or chat_type');
+        }
+
+        $recipient = new self(
+            (int) $d['chat_id'],
+            (string) $d['chat_type'],
             isset($d['user_id']) ? (int) $d['user_id'] : null
         );
+        $recipient->postId = isset($d['post_id']) ? (string) $d['post_id'] : null;
+
+        return $recipient;
     }
 }
 
@@ -521,6 +540,7 @@ class Recipient
 class Attachment
 {
     public string $type;
+    private bool $unknown = false;
     /** @var array<string, mixed>|null */
     public ?array $payload = null;
 
@@ -564,6 +584,17 @@ class Attachment
         $a = new self($type);
         $payload = self::mergedPayload($d);
         $a->payload = $payload;
+
+        $malformed = ($type === AttachmentKind::STICKER && !isset($payload['code']))
+            || ($type === AttachmentKind::INLINE_KEYBOARD && !isset($payload['buttons']))
+            || ($type === AttachmentKind::LOCATION && (!isset($payload['latitude']) || !isset($payload['longitude'])))
+            || ($type === AttachmentKind::DATA && !isset($payload['data']));
+        if ($malformed) {
+            $a->unknown = true;
+            $a->raw = $d;
+
+            return $a;
+        }
 
         switch ($type) {
             case AttachmentKind::IMAGE:
@@ -636,6 +667,10 @@ class Attachment
     /** Return this attachment's dispatcher kind. */
     public function kind(): string
     {
+        if ($this->unknown) {
+            return AttachmentKind::UNKNOWN;
+        }
+
         $known = [
             AttachmentKind::IMAGE,
             AttachmentKind::VIDEO,
@@ -833,6 +868,10 @@ class MessageBody
     /** Parse a message body, preserving malformed attachments as unknown where possible. */
     public static function fromArray(array $d): self
     {
+        if (!array_key_exists('mid', $d) || !array_key_exists('seq', $d)) {
+            throw new InvalidResponseException('Message body is missing mid or seq');
+        }
+
         $atts = [];
         foreach ((array) ($d['attachments'] ?? []) as $raw) {
             if (is_array($raw)) {
@@ -853,8 +892,8 @@ class MessageBody
         }
 
         return new self(
-            (string) ($d['mid'] ?? ''),
-            (int) ($d['seq'] ?? 0),
+            (string) $d['mid'],
+            (int) $d['seq'],
             isset($d['text']) ? (string) $d['text'] : null,
             $atts,
             $markup
@@ -916,8 +955,7 @@ class Message
     /** Legacy convenience alias for `$message->stat?->views`. */
     public ?int $statViews = null;
     public ?string $url = null;
-    /** @var array<string, mixed>|null */
-    public ?array $constructor = null;
+    public ?User $constructor = null;
 
     public function __construct(Recipient $recipient, int $timestamp, MessageBody $body, ?User $sender = null)
     {
@@ -965,19 +1003,66 @@ class Message
     /** Parse a message object from a MAX response. */
     public static function fromArray(array $d): self
     {
+        if (
+            !array_key_exists('timestamp', $d)
+            || !isset($d['recipient'], $d['body'])
+            || !is_array($d['recipient'])
+            || !is_array($d['body'])
+        ) {
+            throw new InvalidResponseException('Message is missing timestamp, recipient, or body');
+        }
+
         $msg = new self(
-            Recipient::fromArray((array) ($d['recipient'] ?? [])),
-            (int) ($d['timestamp'] ?? 0),
-            MessageBody::fromArray((array) ($d['body'] ?? [])),
+            Recipient::fromArray($d['recipient']),
+            (int) $d['timestamp'],
+            MessageBody::fromArray($d['body']),
             isset($d['sender']) && is_array($d['sender']) ? User::fromArray($d['sender']) : null
         );
         $msg->link = isset($d['link']) && is_array($d['link']) ? LinkedMessage::fromArray($d['link']) : null;
         $msg->stat = isset($d['stat']) && is_array($d['stat']) ? MessageStat::fromArray($d['stat']) : null;
         $msg->statViews = $msg->stat !== null ? $msg->stat->views : null;
         $msg->url = isset($d['url']) ? (string) $d['url'] : null;
-        $msg->constructor = isset($d['constructor']) && is_array($d['constructor']) ? $d['constructor'] : null;
+        $msg->constructor = isset($d['constructor']) && is_array($d['constructor'])
+            ? User::fromArray($d['constructor'])
+            : null;
 
         return $msg;
+    }
+}
+
+/** Message payload emitted after an interactive construction flow. */
+class ConstructedMessage
+{
+    public ?User $sender;
+    public int $timestamp;
+    public ?LinkedMessage $link = null;
+    public MessageBody $body;
+
+    /** Create a constructed message. */
+    public function __construct(int $timestamp, MessageBody $body, ?User $sender = null)
+    {
+        $this->timestamp = $timestamp;
+        $this->body = $body;
+        $this->sender = $sender;
+    }
+
+    /** Parse a constructed message response. */
+    public static function fromArray(array $data): self
+    {
+        if (!isset($data['body']) || !is_array($data['body']) || !array_key_exists('timestamp', $data)) {
+            throw new InvalidResponseException('Constructed message is missing timestamp or body');
+        }
+
+        $message = new self(
+            (int) $data['timestamp'],
+            MessageBody::fromArray($data['body']),
+            isset($data['sender']) && is_array($data['sender']) ? User::fromArray($data['sender']) : null
+        );
+        $message->link = isset($data['link']) && is_array($data['link'])
+            ? LinkedMessage::fromArray($data['link'])
+            : null;
+
+        return $message;
     }
 }
 
@@ -996,9 +1081,270 @@ class MessageList
     /** Parse a message list response. */
     public static function fromArray(array $d): self
     {
+        if (!isset($d['messages']) || !is_array($d['messages'])) {
+            throw new InvalidResponseException('Message list is missing messages');
+        }
+
         return new self(
-            array_map(static fn(array $m) => Message::fromArray($m), $d['messages'] ?? [])
+            array_map(static fn(array $m): Message => Message::fromArray($m), $d['messages'])
         );
+    }
+}
+
+/** Text and markup carried by a channel-post comment. */
+class CommentMessageBody
+{
+    public string $mid;
+    public int $seq;
+    public ?string $text;
+    /** @var MarkupElement[] */
+    public array $markup;
+
+    /** @param MarkupElement[] $markup */
+    public function __construct(string $mid, int $seq, ?string $text = null, array $markup = [])
+    {
+        $this->mid = $mid;
+        $this->seq = $seq;
+        $this->text = $text;
+        $this->markup = $markup;
+    }
+
+    /** Parse a comment body with lossy markup fallback. */
+    public static function fromArray(array $data): self
+    {
+        if (!array_key_exists('mid', $data) || !array_key_exists('seq', $data)) {
+            throw new InvalidResponseException('Comment body is missing mid or seq');
+        }
+
+        $markup = [];
+        foreach ((array) ($data['markup'] ?? []) as $rawMarkup) {
+            if (is_array($rawMarkup)) {
+                $markup[] = MarkupElement::fromArray($rawMarkup);
+            }
+        }
+
+        return new self(
+            (string) $data['mid'],
+            (int) $data['seq'],
+            isset($data['text']) ? (string) $data['text'] : null,
+            $markup
+        );
+    }
+}
+
+/** Parent-comment metadata attached to a reply. */
+class CommentLinkedMessage
+{
+    public string $type;
+    public ?User $sender = null;
+    public ?int $chatId = null;
+    public ?CommentMessageBody $message = null;
+
+    /** Create linked-comment metadata. */
+    public function __construct(string $type)
+    {
+        $this->type = $type;
+    }
+
+    /** Parse linked-comment metadata. */
+    public static function fromArray(array $data): self
+    {
+        $linked = new self((string) ($data['type'] ?? ''));
+        $linked->sender = isset($data['sender']) && is_array($data['sender'])
+            ? User::fromArray($data['sender'])
+            : null;
+        $linked->chatId = isset($data['chat_id']) ? (int) $data['chat_id'] : null;
+        $linked->message = isset($data['message']) && is_array($data['message'])
+            ? CommentMessageBody::fromArray($data['message'])
+            : null;
+
+        return $linked;
+    }
+}
+
+/** A comment attached to a channel post. */
+class CommentMessage
+{
+    public ?User $sender;
+    public Recipient $recipient;
+    public int $timestamp;
+    public ?CommentLinkedMessage $link = null;
+    public CommentMessageBody $body;
+
+    /** Create a channel-post comment. */
+    public function __construct(Recipient $recipient, int $timestamp, CommentMessageBody $body, ?User $sender = null)
+    {
+        $this->recipient = $recipient;
+        $this->timestamp = $timestamp;
+        $this->body = $body;
+        $this->sender = $sender;
+    }
+
+    /** Parse a comment returned by MAX. */
+    public static function fromArray(array $data): self
+    {
+        if (
+            !array_key_exists('timestamp', $data)
+            || !isset($data['recipient'], $data['body'])
+            || !is_array($data['recipient'])
+            || !is_array($data['body'])
+        ) {
+            throw new InvalidResponseException('Comment is missing timestamp, recipient, or body');
+        }
+
+        $comment = new self(
+            Recipient::fromArray($data['recipient']),
+            (int) $data['timestamp'],
+            CommentMessageBody::fromArray($data['body']),
+            isset($data['sender']) && is_array($data['sender']) ? User::fromArray($data['sender']) : null
+        );
+        $comment->link = isset($data['link']) && is_array($data['link'])
+            ? CommentLinkedMessage::fromArray($data['link'])
+            : null;
+
+        return $comment;
+    }
+}
+
+/** Page returned by the experimental comments API. */
+class CommentList
+{
+    /** @var CommentMessage[] */
+    public array $messages;
+    public ?int $marker;
+
+    /** @param CommentMessage[] $messages */
+    public function __construct(array $messages, ?int $marker = null)
+    {
+        $this->messages = $messages;
+        $this->marker = $marker;
+    }
+
+    /** Parse a comments page. */
+    public static function fromArray(array $data): self
+    {
+        if (!isset($data['messages']) || !is_array($data['messages'])) {
+            throw new InvalidResponseException('Comment list is missing messages');
+        }
+
+        return new self(
+            array_map(static fn(array $comment): CommentMessage => CommentMessage::fromArray($comment), $data['messages']),
+            isset($data['marker']) ? (int) $data['marker'] : null
+        );
+    }
+}
+
+/** Filters accepted by GET /messages/{messageId}/comments. */
+class GetCommentsOptions
+{
+    /** @var string[]|null */
+    public ?array $commentIds = null;
+    public ?int $before = null;
+    public ?int $after = null;
+    public ?int $count = null;
+
+    /** Validate and serialize comment filters as query parameters. */
+    public function toQueryArray(): array
+    {
+        if ($this->count !== null && ($this->count < 1 || $this->count > 100)) {
+            throw new ValidationException('count', 'must be between 1 and 100');
+        }
+        if (($this->before !== null && $this->before < 0) || ($this->after !== null && $this->after < 0)) {
+            throw new ValidationException('timestamp', 'must not be negative');
+        }
+
+        $query = [];
+        if ($this->commentIds !== null) {
+            foreach ($this->commentIds as $commentId) {
+                if (!is_string($commentId) || $commentId === '') {
+                    throw new ValidationException('comment_ids', 'IDs must not be empty');
+                }
+            }
+            $query['comment_ids'] = implode(',', $this->commentIds);
+        }
+        if ($this->before !== null) {
+            $query['before'] = $this->before;
+        }
+        if ($this->after !== null) {
+            $query['after'] = $this->after;
+        }
+        if ($this->count !== null) {
+            $query['count'] = $this->count;
+        }
+
+        return $query;
+    }
+}
+
+/** Body used to create or edit a comment. */
+class NewCommentBody
+{
+    public ?string $text = null;
+    public ?NewMessageLink $link = null;
+    public ?string $format = null;
+
+    /** Create a plain-text comment body. */
+    public static function text(string $text): self
+    {
+        $body = new self();
+        $body->text = $text;
+
+        return $body;
+    }
+
+    /** Make this comment a reply to a parent comment. */
+    public function withReplyTo(string $commentId): self
+    {
+        $this->link = new NewMessageLink(LinkType::REPLY, $commentId);
+
+        return $this;
+    }
+
+    /** Set markdown or HTML formatting. */
+    public function withFormat(string $format): self
+    {
+        $this->format = $format;
+
+        return $this;
+    }
+
+    /** Validate documented comment constraints. */
+    public function validate(): void
+    {
+        if ($this->text !== null && self::unicodeLength($this->text, 'text') > 4000) {
+            throw new ValidationException('text', 'must not exceed 4000 characters');
+        }
+        if ($this->link !== null && $this->link->type !== LinkType::REPLY) {
+            throw new ValidationException('link.type', 'comments only support reply links');
+        }
+    }
+
+    /** Serialize this comment body for MAX. */
+    public function toArray(): array
+    {
+        $data = [];
+        if ($this->text !== null) {
+            $data['text'] = $this->text;
+        }
+        if ($this->link !== null) {
+            $data['link'] = $this->link->toArray();
+        }
+        if ($this->format !== null) {
+            $data['format'] = $this->format;
+        }
+
+        return $data;
+    }
+
+    /** Count Unicode code points without requiring ext-mbstring. */
+    private static function unicodeLength(string $value, string $field): int
+    {
+        $count = preg_match_all('/./us', $value, $unused);
+        if ($count === false) {
+            throw new ValidationException($field, 'must contain valid UTF-8');
+        }
+
+        return $count;
     }
 }
 
@@ -1018,7 +1364,6 @@ class Button
     public string $text;
     public ?string $payload = null;
     public ?string $url = null;
-    public ?string $intent = null;
     public ?bool $quick = null;
     public ?string $webApp = null;
     public ?int $contactId = null;
@@ -1034,32 +1379,27 @@ class Button
     }
 
     /** Create a callback button. */
-    public static function callback(string $text, string $payload, ?string $intent = null): self
+    public static function callback(string $text, string $payload): self
     {
         $b = new self('callback', $text);
         $b->payload = $payload;
-        $b->intent = $intent;
 
         return $b;
     }
 
     /** Create a link button. */
-    public static function link(string $text, string $url, ?string $intent = null): self
+    public static function link(string $text, string $url): self
     {
         $b = new self('link', $text);
         $b->url = $url;
-        $b->intent = $intent;
 
         return $b;
     }
 
     /** Create a button that sends its text as a user message. */
-    public static function message(string $text, ?string $intent = null): self
+    public static function message(string $text): self
     {
-        $b = new self('message', $text);
-        $b->intent = $intent;
-
-        return $b;
+        return new self('message', $text);
     }
 
     /** Create an open_app button with an official MAX web_app field. */
@@ -1146,9 +1486,6 @@ class Button
         if ($this->url !== null) {
             $d['url'] = $this->url;
         }
-        if ($this->intent !== null) {
-            $d['intent'] = $this->intent;
-        }
         if ($this->quick !== null) {
             $d['quick'] = $this->quick;
         }
@@ -1180,7 +1517,6 @@ class Button
         $b = new self((string) ($d['type'] ?? 'callback'), (string) ($d['text'] ?? ''));
         $b->payload = isset($d['payload']) ? (string) $d['payload'] : null;
         $b->url = isset($d['url']) ? (string) $d['url'] : null;
-        $b->intent = isset($d['intent']) ? (string) $d['intent'] : null;
         $b->quick = isset($d['quick']) ? (bool) $d['quick'] : null;
         $b->webApp = isset($d['web_app']) ? (string) $d['web_app'] : null;
         $b->contactId = isset($d['contact_id']) ? (int) $d['contact_id'] : null;
@@ -1190,6 +1526,31 @@ class Button
         $b->uuid = isset($d['uuid']) ? (int) $d['uuid'] : null;
 
         return $b;
+    }
+
+    /** Validate fields required by the documented button kind. */
+    public function validate(): void
+    {
+        if ($this->text === '') {
+            throw new ValidationException('button.text', 'value is empty');
+        }
+        if ($this->type === 'callback' && ($this->payload === null || $this->payload === '')) {
+            throw new ValidationException('button.payload', 'value is empty');
+        }
+        if ($this->type === 'link' && $this->url !== null && self::unicodeLength($this->url) > 2048) {
+            throw new ValidationException('button.url', 'must not exceed 2048 characters');
+        }
+    }
+
+    /** Count Unicode code points for URL validation. */
+    private static function unicodeLength(string $value): int
+    {
+        $count = preg_match_all('/./us', $value, $unused);
+        if ($count === false) {
+            throw new ValidationException('button.url', 'must contain valid UTF-8');
+        }
+
+        return $count;
     }
 }
 
@@ -1215,6 +1576,36 @@ class KeyboardPayload
             ),
         ];
     }
+
+    /** Validate keyboard row, width, and button constraints. */
+    public function validate(): void
+    {
+        if (count($this->buttons) > 30) {
+            throw new ValidationException('keyboard.buttons', 'must not contain more than 30 rows');
+        }
+
+        foreach ($this->buttons as $rowIndex => $row) {
+            if (count($row) > 7) {
+                throw new ValidationException("keyboard.buttons[{$rowIndex}]", 'must not contain more than 7 buttons');
+            }
+            $hasWideButton = false;
+            foreach ($row as $button) {
+                if (!$button instanceof Button) {
+                    throw new ValidationException("keyboard.buttons[{$rowIndex}]", 'must contain Button instances');
+                }
+                if (in_array($button->type, ['link', 'open_app', 'request_geo_location', 'request_contact'], true)) {
+                    $hasWideButton = true;
+                }
+                $button->validate();
+            }
+            if ($hasWideButton && count($row) > 3) {
+                throw new ValidationException(
+                    "keyboard.buttons[{$rowIndex}]",
+                    'rows with link, open_app, request_geo_location, or request_contact buttons are limited to 3 buttons'
+                );
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1238,10 +1629,14 @@ class PhotoToken
     /** Parse a photo token from an upload response. */
     public static function fromArray(array $d): self
     {
+        if (!array_key_exists('token', $d)) {
+            throw new InvalidResponseException('Photo token entry is missing token');
+        }
+
         $extra = $d;
         unset($extra['token']);
 
-        return new self((string) ($d['token'] ?? ''), $extra);
+        return new self((string) $d['token'], $extra);
     }
 
     /** Serialize this photo token. */
@@ -1331,18 +1726,85 @@ class UploadedToken
     }
 }
 
+/** Sticker payload accepted in an outgoing message. */
+class StickerAttachmentPayload
+{
+    public string $code;
+
+    /** Create a sticker payload from a MAX sticker code. */
+    public function __construct(string $code)
+    {
+        $this->code = $code;
+    }
+
+    /** Serialize this sticker payload. */
+    public function toArray(): array
+    {
+        return ['code' => $this->code];
+    }
+}
+
+/** Contact card accepted in an outgoing message. */
+class ContactAttachmentPayload
+{
+    public ?string $name = null;
+    public ?int $contactId = null;
+    public ?string $vcfInfo = null;
+    public ?string $vcfPhone = null;
+
+    /** Serialize this contact payload. */
+    public function toArray(): array
+    {
+        $data = ['name' => $this->name];
+        if ($this->contactId !== null) {
+            $data['contact_id'] = $this->contactId;
+        }
+        if ($this->vcfInfo !== null) {
+            $data['vcf_info'] = $this->vcfInfo;
+        }
+        if ($this->vcfPhone !== null) {
+            $data['vcf_phone'] = $this->vcfPhone;
+        }
+
+        return $data;
+    }
+}
+
+/** Shared URL or uploaded resource accepted in an outgoing message. */
+class ShareAttachmentPayload
+{
+    public ?string $url = null;
+    public ?string $token = null;
+
+    /** Serialize this shared resource payload. */
+    public function toArray(): array
+    {
+        $data = [];
+        if ($this->url !== null) {
+            $data['url'] = $this->url;
+        }
+        if ($this->token !== null) {
+            $data['token'] = $this->token;
+        }
+
+        return $data;
+    }
+}
+
 /** Attachment to include in an outgoing message. */
 class NewAttachment
 {
     public string $type;
     /** @var array<string, mixed> */
     public array $payload;
+    private bool $flat;
 
     /** @param array<string, mixed> $payload */
-    private function __construct(string $type, array $payload)
+    private function __construct(string $type, array $payload, bool $flat = false)
     {
         $this->type = $type;
         $this->payload = $payload;
+        $this->flat = $flat;
     }
 
     /** Create an inline keyboard attachment. */
@@ -1397,9 +1859,82 @@ class NewAttachment
         return new self(AttachmentKind::FILE, (new UploadedToken($token))->toArray());
     }
 
+    /** Create a sticker attachment from a MAX sticker code. */
+    public static function sticker(string $code): self
+    {
+        return new self(AttachmentKind::STICKER, (new StickerAttachmentPayload($code))->toArray());
+    }
+
+    /** Create a contact card attachment. */
+    public static function contact(ContactAttachmentPayload $payload): self
+    {
+        return new self(AttachmentKind::CONTACT, $payload->toArray());
+    }
+
+    /** Create a geographic location attachment. */
+    public static function location(float $latitude, float $longitude): self
+    {
+        return new self(
+            AttachmentKind::LOCATION,
+            ['latitude' => $latitude, 'longitude' => $longitude],
+            true
+        );
+    }
+
+    /** Create a shared URL or uploaded resource attachment. */
+    public static function share(ShareAttachmentPayload $payload): self
+    {
+        return new self(AttachmentKind::SHARE, $payload->toArray());
+    }
+
+    /** Validate required payload fields and coordinate ranges. */
+    public function validate(): void
+    {
+        if ($this->type === AttachmentKind::INLINE_KEYBOARD) {
+            $keyboard = new KeyboardPayload($this->payload['buttons'] ?? []);
+            foreach ($keyboard->buttons as $rowIndex => $row) {
+                foreach ($row as $buttonIndex => $button) {
+                    if (is_array($button)) {
+                        $keyboard->buttons[$rowIndex][$buttonIndex] = Button::fromArray($button);
+                    }
+                }
+            }
+            $keyboard->validate();
+        } elseif ($this->type === AttachmentKind::IMAGE) {
+            if (!isset($this->payload['url']) && !isset($this->payload['token']) && !isset($this->payload['photos'])) {
+                throw new ValidationException('attachments.image.payload', 'url, token, or photos is required');
+            }
+        } elseif (in_array($this->type, [AttachmentKind::VIDEO, AttachmentKind::AUDIO, AttachmentKind::FILE], true)) {
+            if (!isset($this->payload['token']) || $this->payload['token'] === '') {
+                throw new ValidationException('attachments.payload.token', 'value is empty');
+            }
+        } elseif ($this->type === AttachmentKind::STICKER) {
+            if (!isset($this->payload['code']) || $this->payload['code'] === '') {
+                throw new ValidationException('attachments.sticker.payload.code', 'value is empty');
+            }
+        } elseif ($this->type === AttachmentKind::LOCATION) {
+            $latitude = (float) ($this->payload['latitude'] ?? 1000.0);
+            $longitude = (float) ($this->payload['longitude'] ?? 1000.0);
+            if ($latitude < -90.0 || $latitude > 90.0 || $longitude < -180.0 || $longitude > 180.0) {
+                throw new ValidationException(
+                    'attachments.location',
+                    'coordinates are outside valid latitude/longitude ranges'
+                );
+            }
+        } elseif ($this->type === AttachmentKind::SHARE) {
+            if (!isset($this->payload['url']) && !isset($this->payload['token'])) {
+                throw new ValidationException('attachments.share.payload', 'url or token is required');
+            }
+        }
+    }
+
     /** Serialize this outgoing attachment for the MAX API. */
     public function toArray(): array
     {
+        if ($this->flat) {
+            return array_merge(['type' => $this->type], $this->payload);
+        }
+
         return ['type' => $this->type, 'payload' => $this->payload];
     }
 }
@@ -1521,6 +2056,22 @@ class NewMessageBody
         return $this;
     }
 
+    /** Validate documented text and attachment constraints. */
+    public function validate(): void
+    {
+        if ($this->text !== null && self::unicodeLength($this->text) > 4000) {
+            throw new ValidationException('text', 'must not exceed 4000 characters');
+        }
+        if ($this->attachments !== null) {
+            foreach ($this->attachments as $attachment) {
+                if (!$attachment instanceof NewAttachment) {
+                    throw new ValidationException('attachments', 'must contain NewAttachment instances');
+                }
+                $attachment->validate();
+            }
+        }
+    }
+
     /** Serialize this body for the MAX API. */
     public function toArray(): array
     {
@@ -1542,6 +2093,17 @@ class NewMessageBody
         }
 
         return $d;
+    }
+
+    /** Count Unicode code points without requiring ext-mbstring. */
+    private static function unicodeLength(string $value): int
+    {
+        $count = preg_match_all('/./us', $value, $unused);
+        if ($count === false) {
+            throw new ValidationException('text', 'must contain valid UTF-8');
+        }
+
+        return $count;
     }
 }
 
@@ -1647,7 +2209,11 @@ class SimpleResult
     /** Parse a simple result response. */
     public static function fromArray(array $d): self
     {
-        $r = new self((bool) ($d['success'] ?? false), isset($d['message']) ? (string) $d['message'] : null);
+        if (!array_key_exists('success', $d)) {
+            throw new InvalidResponseException('Simple result is missing success');
+        }
+
+        $r = new self((bool) $d['success'], isset($d['message']) ? (string) $d['message'] : null);
         $r->failedUserIds = isset($d['failed_user_ids']) ? array_map('intval', (array) $d['failed_user_ids']) : null;
         $r->failedUserDetails = isset($d['failed_user_details']) ? (array) $d['failed_user_details'] : null;
 
@@ -1668,7 +2234,11 @@ class PinnedMessage
     /** Parse a pinned message response. */
     public static function fromArray(array $d): self
     {
-        return new self(Message::fromArray((array) ($d['message'] ?? [])));
+        if (!isset($d['message']) || !is_array($d['message'])) {
+            throw new InvalidResponseException('Pinned message response is missing message');
+        }
+
+        return new self(Message::fromArray($d['message']));
     }
 }
 
@@ -1700,24 +2270,65 @@ class PinMessageBody
 class BotCommand
 {
     public string $name;
-    public string $description;
+    public ?string $description;
 
-    public function __construct(string $name, string $description)
+    /** Create a command with an optional description. */
+    public function __construct(string $name, ?string $description = null)
     {
         $this->name = $name;
         $this->description = $description;
     }
 
+    /** Create a command without a description. */
+    public static function named(string $name): self
+    {
+        return new self($name);
+    }
+
     /** Parse a bot command object. */
     public static function fromArray(array $d): self
     {
-        return new self((string) ($d['name'] ?? ''), (string) ($d['description'] ?? ''));
+        if (!array_key_exists('name', $d)) {
+            throw new InvalidResponseException('Bot command is missing name');
+        }
+
+        return new self(
+            (string) $d['name'],
+            isset($d['description']) ? (string) $d['description'] : null
+        );
     }
 
     /** Serialize this command for the MAX API. */
     public function toArray(): array
     {
-        return ['name' => $this->name, 'description' => $this->description];
+        $data = ['name' => $this->name];
+        if ($this->description !== null) {
+            $data['description'] = $this->description;
+        }
+
+        return $data;
+    }
+}
+
+/** Response returned after replacing the current bot command list. */
+class BotCommands
+{
+    /** @var BotCommand[] */
+    public array $commands;
+
+    /** @param BotCommand[] $commands */
+    public function __construct(array $commands = [])
+    {
+        $this->commands = $commands;
+    }
+
+    /** Parse the configured command list. */
+    public static function fromArray(array $data): self
+    {
+        return new self(array_map(
+            static fn(array $command): BotCommand => BotCommand::fromArray($command),
+            $data['commands'] ?? []
+        ));
     }
 }
 
@@ -1739,7 +2350,11 @@ class Subscription
     /** Parse a webhook subscription object. */
     public static function fromArray(array $d): self
     {
-        $s = new self((string) ($d['url'] ?? ''), (int) ($d['time'] ?? 0));
+        if (!array_key_exists('url', $d) || !array_key_exists('time', $d)) {
+            throw new InvalidResponseException('Subscription is missing url or time');
+        }
+
+        $s = new self((string) $d['url'], (int) $d['time']);
         $s->updateTypes = isset($d['update_types']) ? array_values((array) $d['update_types']) : null;
         $s->version = isset($d['version']) ? (string) $d['version'] : null;
 
@@ -1762,8 +2377,12 @@ class SubscriptionList
     /** Parse a subscription list response. */
     public static function fromArray(array $d): self
     {
+        if (!isset($d['subscriptions']) || !is_array($d['subscriptions'])) {
+            throw new InvalidResponseException('Subscription list is missing subscriptions');
+        }
+
         return new self(
-            array_map(static fn(array $s) => Subscription::fromArray($s), $d['subscriptions'] ?? [])
+            array_map(static fn(array $s): Subscription => Subscription::fromArray($s), $d['subscriptions'])
         );
     }
 }
@@ -1851,7 +2470,11 @@ class UploadEndpoint
     /** Parse an upload endpoint response. */
     public static function fromArray(array $d): self
     {
-        return new self((string) ($d['url'] ?? ''), isset($d['token']) ? (string) $d['token'] : null);
+        if (!array_key_exists('url', $d)) {
+            throw new InvalidResponseException('Upload endpoint is missing url');
+        }
+
+        return new self((string) $d['url'], isset($d['token']) ? (string) $d['token'] : null);
     }
 }
 
@@ -1942,7 +2565,11 @@ class VideoInfo
     /** Parse video metadata from a MAX response. */
     public static function fromArray(array $d): self
     {
-        $v = new self((string) ($d['token'] ?? ''));
+        if (!array_key_exists('token', $d)) {
+            throw new InvalidResponseException('Video metadata is missing token');
+        }
+
+        $v = new self((string) $d['token']);
         $v->urls = isset($d['urls']) && is_array($d['urls']) ? VideoUrls::fromArray($d['urls']) : null;
         $v->thumbnail = isset($d['thumbnail']) && is_array($d['thumbnail'])
             ? PhotoAttachmentPayload::fromArray($d['thumbnail'])

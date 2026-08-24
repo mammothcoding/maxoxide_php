@@ -4,88 +4,136 @@ declare(strict_types=1);
 
 namespace Maxoxide;
 
+use JsonException;
+use stdClass;
 use Throwable;
 
-/**
- * Minimal webhook receiver for the Max Bot API.
- *
- * Does NOT require any framework — works with plain PHP-FPM / Apache.
- *
- * How it works:
- *   1. Your bot registers a webhook via Bot::subscribe().
- *   2. Max sends POST requests to your HTTPS endpoint.
- *   3. WebhookReceiver verifies the optional secret, parses the Update
- *      and passes it to your Dispatcher.
- *
- * Requirements from Max API:
- *   - Endpoint reachable over HTTPS on port 443.
- *   - No self-signed certificates.
- *   - Must return HTTP 200 within 30 seconds.
- *
- * Usage in your webhook entry point (e.g. webhook.php):
- *
- *   <?php
- *   require 'vendor/autoload.php';
- *
- *   $bot = new \Maxoxide\Bot('your_token');
- *   $dp  = new \Maxoxide\Dispatcher($bot);
- *
- *   $dp->onCommand('/start', function (\Maxoxide\Context $ctx) {
- *       $ctx->bot->sendTextToChat($ctx->update->message->chatId(), 'Hello!');
- *   });
- *
- *   \Maxoxide\WebhookReceiver::handle($dp, secret: 'my_secret_123');
- */
+/** Framework-neutral, bounded webhook receiver for the MAX Bot API. */
 class WebhookReceiver
 {
+    public const SECRET_HEADER = 'X-Max-Bot-Api-Secret';
+    public const DEFAULT_MAX_BODY_SIZE = 1024 * 1024;
+
     /**
-     * Handle one incoming webhook request.
+     * Read and process one request from the PHP SAPI environment.
      *
-     * Call this at the very end of your webhook entry script.
-     * Returns immediately after dispatching (does not loop).
-     *
-     * @param Dispatcher  $dispatcher  Your configured dispatcher.
-     * @param string|null $secret      The shared secret set in SubscribeBody::$secret.
-     *                                 When provided, any request with a wrong or missing
-     *                                 X-Max-Bot-Api-Secret header is rejected with 401.
+     * The body is bounded before JSON decoding, and this method emits only an
+     * HTTP status with a short non-sensitive error phrase.
      */
-    public static function handle(Dispatcher $dispatcher, ?string $secret = null): void
-    {
-        // ── 1. Verify secret ────────────────────────────────────────────────
-        if ($secret !== null) {
-            $provided = $_SERVER['HTTP_X_MAX_BOT_API_SECRET'] ?? '';
-            if ($provided !== $secret) {
-                http_response_code(401);
-                echo 'Unauthorized';
-                return;
+    public static function handle(
+        Dispatcher $dispatcher,
+        ?string $secret = null,
+        int $maxBodySize = self::DEFAULT_MAX_BODY_SIZE
+    ): void {
+        self::validateConfiguration($secret, $maxBodySize);
+        $method = isset($_SERVER['REQUEST_METHOD']) ? (string) $_SERVER['REQUEST_METHOD'] : '';
+        $providedSecret = isset($_SERVER['HTTP_X_MAX_BOT_API_SECRET'])
+            ? (string) $_SERVER['HTTP_X_MAX_BOT_API_SECRET']
+            : null;
+
+        if ($method !== 'POST') {
+            self::emit(405);
+
+            return;
+        }
+
+        $contentLength = isset($_SERVER['CONTENT_LENGTH']) ? (string) $_SERVER['CONTENT_LENGTH'] : null;
+        if ($contentLength !== null && preg_match('/^[0-9]+$/D', $contentLength) === 1 && (int) $contentLength > $maxBodySize) {
+            self::emit(413);
+
+            return;
+        }
+
+        $stream = fopen('php://input', 'rb');
+        $body = $stream !== false ? stream_get_contents($stream, $maxBodySize + 1) : false;
+        if (is_resource($stream)) {
+            fclose($stream);
+        }
+        $status = is_string($body)
+            ? self::process($dispatcher, $method, $providedSecret, $body, $secret, $maxBodySize)
+            : 400;
+        self::emit($status);
+    }
+
+    /** Validate and dispatch one already-buffered webhook request. */
+    public static function process(
+        Dispatcher $dispatcher,
+        string $method,
+        ?string $providedSecret,
+        string $body,
+        ?string $secret = null,
+        int $maxBodySize = self::DEFAULT_MAX_BODY_SIZE
+    ): int {
+        self::validateConfiguration($secret, $maxBodySize);
+        $status = 200;
+
+        if ($method !== 'POST') {
+            $status = 405;
+        } elseif (strlen($body) > $maxBodySize) {
+            $status = 413;
+        } elseif (!self::secretMatches($secret, $providedSecret)) {
+            $status = 401;
+        } else {
+            $raw = null;
+            try {
+                $decoded = json_decode($body, false, 512, JSON_THROW_ON_ERROR);
+                $raw = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+            } catch (JsonException $error) {
+                $decoded = null;
+            }
+
+            if (!$decoded instanceof stdClass || !is_array($raw)) {
+                $status = 400;
+            } else {
+                try {
+                    /** @var array<string, mixed> $raw */
+                    $dispatcher->dispatchRaw($raw);
+                } catch (Throwable $error) {
+                    $status = 500;
+                }
             }
         }
 
-        // ── 2. Only accept POST ──────────────────────────────────────────────
-        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
-            http_response_code(405);
-            echo 'Method Not Allowed';
-            return;
+        return $status;
+    }
+
+    /** Compare fixed-size SHA-256 digests instead of plaintext secrets. */
+    private static function secretMatches(?string $expectedSecret, ?string $providedSecret): bool
+    {
+        $matches = true;
+        if ($expectedSecret !== null) {
+            $expectedDigest = hash('sha256', $expectedSecret, true);
+            $providedDigest = hash('sha256', $providedSecret ?? '', true);
+            $matches = hash_equals($expectedDigest, $providedDigest);
         }
 
-        // ── 3. Read & parse the request body ────────────────────────────────
-        $raw  = file_get_contents('php://input');
-        $data = json_decode((string) $raw, true);
+        return $matches;
+    }
 
-        if (!is_array($data)) {
-            // Return 200 so Max does not retry a permanently malformed payload.
-            http_response_code(200);
-            return;
+    /** Reject insecure or ineffective receiver configuration. */
+    private static function validateConfiguration(?string $secret, int $maxBodySize): void
+    {
+        if ($secret !== null && $secret === '') {
+            throw new ConfigurationException('Webhook secret must not be empty');
         }
-
-        // ── 4. Dispatch raw JSON first, then typed handlers ──────────────────
-        try {
-            $dispatcher->dispatchRaw($data);
-        } catch (Throwable $e) {
-            // Log but still return 200 to avoid Max retrying indefinitely.
-            fwrite(STDERR, "[maxoxide] Webhook dispatch error: {$e->getMessage()}\n");
+        if ($maxBodySize < 1) {
+            throw new ConfigurationException('Webhook body limit must be greater than zero');
         }
+    }
 
-        http_response_code(200);
+    /** Emit one webhook status and a non-sensitive diagnostic phrase. */
+    private static function emit(int $status): void
+    {
+        $messages = [
+            400 => 'Bad Request',
+            401 => 'Unauthorized',
+            405 => 'Method Not Allowed',
+            413 => 'Payload Too Large',
+            500 => 'Internal Server Error',
+        ];
+        http_response_code($status);
+        if (isset($messages[$status])) {
+            echo $messages[$status];
+        }
     }
 }

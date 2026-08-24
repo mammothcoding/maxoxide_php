@@ -14,11 +14,40 @@ class Context
 {
     public Bot $bot;
     public Update $update;
+    /** @var array<string, object> */
+    private array $state;
 
-    public function __construct(Bot $bot, Update $update)
+    /** @param array<string, object> $state */
+    public function __construct(Bot $bot, Update $update, array $state = [])
     {
         $this->bot = $bot;
         $this->update = $update;
+        $this->state = $state;
+    }
+
+    /** Return application state registered for an exact concrete class. */
+    public function state(string $className): ?object
+    {
+        return $this->state[$className] ?? null;
+    }
+
+    /** Return trimmed text following the first command token. */
+    public function commandArguments(): ?string
+    {
+        $message = Filter::messageFrom($this->update);
+        $text = $message !== null ? $message->text() : null;
+        $arguments = null;
+        if ($text !== null) {
+            $parts = preg_split('/\s+/u', trim($text), 2);
+            if (is_array($parts) && isset($parts[1]) && $parts[1] !== '') {
+                $arguments = trim($parts[1]);
+                if ($arguments === '') {
+                    $arguments = null;
+                }
+            }
+        }
+
+        return $arguments;
     }
 }
 
@@ -59,6 +88,53 @@ class RawUpdateContext
     }
 }
 
+/** Remaining middleware chain passed to a dispatcher middleware callback. */
+class Next
+{
+    /** @var Closure[] */
+    private array $middlewares;
+    private Closure $handler;
+    private int $index;
+
+    /** @internal Create one cursor into a middleware chain. */
+    public function __construct(array $middlewares, Closure $handler, int $index = 0)
+    {
+        $this->middlewares = $middlewares;
+        $this->handler = $handler;
+        $this->index = $index;
+    }
+
+    /** Continue through the next middleware and eventually invoke the handler. */
+    public function run(Context $context): void
+    {
+        if (isset($this->middlewares[$this->index])) {
+            $middleware = $this->middlewares[$this->index];
+            $next = new self($this->middlewares, $this->handler, $this->index + 1);
+            $middleware($context, $next);
+        } else {
+            ($this->handler)($context);
+        }
+    }
+}
+
+/** Shared handle that requests a graceful stop of synchronous polling. */
+class DispatcherShutdown
+{
+    private bool $shutdown = false;
+
+    /** Request dispatcher shutdown. */
+    public function shutdown(): void
+    {
+        $this->shutdown = true;
+    }
+
+    /** Return whether shutdown has already been requested. */
+    public function isShutdown(): bool
+    {
+        return $this->shutdown;
+    }
+}
+
 /**
  * Composable update filter used by Dispatcher::onUpdate().
  */
@@ -94,6 +170,18 @@ class Filter
     public static function callback(): self
     {
         return new self(static fn(Update $u): bool => $u->type === 'message_callback');
+    }
+
+    /** Match Mini App message-construction requests. */
+    public static function messageConstructionRequest(): self
+    {
+        return new self(static fn(Update $u): bool => $u->type === 'message_construction_request');
+    }
+
+    /** Match completed interactive message-construction updates. */
+    public static function messageConstructed(): self
+    {
+        return new self(static fn(Update $u): bool => $u->type === 'message_constructed');
     }
 
     /** Match bot_started updates. */
@@ -180,14 +268,14 @@ class Filter
         return new self(static fn(Update $u): bool => $u->type === 'message_chat_created');
     }
 
-    /** Match new messages whose text starts with a command string. */
+    /** Match new messages whose first token equals a command string. */
     public static function command(string $command): self
     {
         return new self(static function (Update $u) use ($command): bool {
             $message = self::messageFromUpdate($u);
             $text = $u->type === 'message_created' && $message !== null ? $message->text() : null;
 
-            return $text !== null && strpos($text, $command) === 0;
+            return $text !== null && self::commandMatches($text, $command);
         });
     }
 
@@ -247,7 +335,7 @@ class Filter
     {
         $phpPattern = self::normalizeRegexPattern($pattern);
         if (@preg_match($phpPattern, '') === false) {
-            throw new MaxException("Invalid regex filter: {$pattern}");
+            throw new ValidationException('pattern', "invalid regular expression: {$pattern}");
         }
 
         return new self(static function (Update $u) use ($phpPattern): bool {
@@ -332,6 +420,12 @@ class Filter
         return (bool) ($this->matcher)($update);
     }
 
+    /** @internal Return the message carried by an update, if any. */
+    public static function messageFrom(Update $update): ?Message
+    {
+        return self::messageFromUpdate($update);
+    }
+
     /** Return the message carried by an update, if any. */
     private static function messageFromUpdate(Update $update): ?Message
     {
@@ -362,6 +456,24 @@ class Filter
         return $matched;
     }
 
+    /** Compare the first whitespace-delimited token with one configured command. */
+    private static function commandMatches(string $text, string $expected): bool
+    {
+        $parts = preg_split('/\s+/u', trim($text), 2);
+        $token = is_array($parts) && isset($parts[0]) ? $parts[0] : '';
+        if ($token === '') {
+            $matches = false;
+        } elseif (strpos($expected, '@') !== false) {
+            $matches = $token === $expected;
+        } else {
+            $mention = strpos($token, '@');
+            $command = $mention === false ? $token : substr($token, 0, $mention);
+            $matches = $command === $expected;
+        }
+
+        return $matches;
+    }
+
     /** Convert a raw Rust-style regex string to a PHP PCRE pattern when needed. */
     private static function normalizeRegexPattern(string $pattern): string
     {
@@ -389,6 +501,10 @@ class Dispatcher
     /** @var array<int, array{filter: Filter, handler: Closure}> */
     private array $handlers = [];
     /** @var Closure[] */
+    private array $middlewares = [];
+    /** @var array<string, object> */
+    private array $contextData = [];
+    /** @var Closure[] */
     private array $startHandlers = [];
     /** @var Closure[] */
     private array $rawUpdateHandlers = [];
@@ -397,15 +513,21 @@ class Dispatcher
     private ?Closure $errorHandler = null;
     private int $pollTimeout = 30;
     private int $pollLimit = 100;
+    private DispatcherShutdown $shutdown;
 
+    /** Create a synchronous dispatcher for one Bot client. */
     public function __construct(Bot $bot)
     {
         $this->bot = $bot;
+        $this->shutdown = new DispatcherShutdown();
     }
 
     /** Set long-poll timeout in seconds. */
     public function setPollTimeout(int $seconds): self
     {
+        if ($seconds < 1 || $seconds > 90) {
+            throw new ConfigurationException('Polling timeout must be between 1 and 90 seconds');
+        }
         $this->pollTimeout = $seconds;
 
         return $this;
@@ -414,6 +536,9 @@ class Dispatcher
     /** Set max updates per poll request. */
     public function setPollLimit(int $limit): self
     {
+        if ($limit < 1) {
+            throw new ConfigurationException('Polling update limit must be greater than zero');
+        }
         $this->pollLimit = $limit;
 
         return $this;
@@ -423,6 +548,28 @@ class Dispatcher
     public function onError(callable $handler): self
     {
         $this->errorHandler = Closure::fromCallable($handler);
+
+        return $this;
+    }
+
+    /** Register object state available through Context::state(). */
+    public function withState(object $state): self
+    {
+        $this->contextData[get_class($state)] = $state;
+
+        return $this;
+    }
+
+    /** Return a shared handle that can stop this dispatcher's polling loop. */
+    public function shutdownHandle(): DispatcherShutdown
+    {
+        return $this->shutdown;
+    }
+
+    /** Register middleware that wraps every matched typed handler. */
+    public function middleware(callable $middleware): self
+    {
+        $this->middlewares[] = Closure::fromCallable($middleware);
 
         return $this;
     }
@@ -457,6 +604,18 @@ class Dispatcher
     public function onCallback(callable $handler): self
     {
         return $this->onUpdate(Filter::callback(), $handler);
+    }
+
+    /** Register a handler for Mini App message-construction requests. */
+    public function onMessageConstructionRequest(callable $handler): self
+    {
+        return $this->onUpdate(Filter::messageConstructionRequest(), $handler);
+    }
+
+    /** Register a handler for completed interactive message construction. */
+    public function onMessageConstructed(callable $handler): self
+    {
+        return $this->onUpdate(Filter::messageConstructed(), $handler);
     }
 
     /** Register a handler for when the bot is first started by a user. */
@@ -572,6 +731,9 @@ class Dispatcher
     /** Register a periodic task that runs while polling is active. */
     public function task(int $intervalSeconds, callable $handler): self
     {
+        if ($intervalSeconds < 1) {
+            throw new ConfigurationException('Scheduled task interval must be greater than zero');
+        }
         $this->scheduledTasks[] = [
             'interval' => $intervalSeconds,
             'next_run' => time() + $intervalSeconds,
@@ -593,7 +755,7 @@ class Dispatcher
     public function dispatchRaw(array $raw): void
     {
         foreach ($this->rawUpdateHandlers as $handler) {
-            $this->invokeRawHandler($handler, $raw);
+            $handler(new RawUpdateContext($this->bot, $raw));
         }
 
         $this->dispatch(Update::fromArray($raw));
@@ -604,65 +766,57 @@ class Dispatcher
     {
         foreach ($this->handlers as $entry) {
             if ($entry['filter']->matches($update)) {
-                $ctx = new Context($this->bot, $update);
-                $this->invokeTypedHandler($entry['handler'], $ctx);
+                $context = new Context($this->bot, $update, $this->contextData);
+                $next = new Next($this->middlewares, $entry['handler']);
+                $next->run($context);
                 break;
             }
         }
     }
 
     /**
-     * Start the long-polling loop. Runs until the process is killed.
+     * Start the long-polling loop. Runs until shutdown is requested.
      *
      * On startup it prints the bot username to STDOUT so you know it is alive.
      */
     public function startPolling(int $retryDelaySec = 5): void
     {
-        try {
-            $me = $this->bot->getMe();
-            echo '[maxoxide] Bot @' . ($me->username ?? 'unknown') . " started (long polling)\n";
-        } catch (Throwable $e) {
-            fwrite(STDERR, "[maxoxide] Failed to fetch bot info: {$e->getMessage()}\n");
-            return;
+        if ($retryDelaySec < 0) {
+            throw new ConfigurationException('Polling retry delay must not be negative');
         }
+        $me = $this->bot->getMe();
+        echo '[maxoxide] Bot @' . ($me->username ?? 'unknown') . " started (long polling)\n";
 
         $this->runStartHandlers();
         $marker = null;
 
-        while (true) {
+        while (!$this->shutdown->isShutdown()) {
             $this->runDueTasks();
+            if ($this->shutdown->isShutdown()) {
+                break;
+            }
+
             try {
                 $resp = $this->bot->getUpdatesRaw($marker, $this->pollTimeout, $this->pollLimit);
                 if ($resp->marker !== null) {
                     $marker = $resp->marker;
                 }
                 foreach ($resp->updates as $rawUpdate) {
-                    $this->dispatchRaw($rawUpdate);
+                    if ($this->shutdown->isShutdown()) {
+                        break;
+                    }
+                    try {
+                        $this->dispatchRaw($rawUpdate);
+                    } catch (Throwable $error) {
+                        $this->handleError($error);
+                    }
                 }
-            } catch (Throwable $e) {
-                fwrite(STDERR, "[maxoxide] Polling error: {$e->getMessage()} - retrying in {$retryDelaySec}s\n");
-                sleep($retryDelaySec);
+            } catch (Throwable $error) {
+                $this->handleError($error);
+                if (!$this->shutdown->isShutdown() && $retryDelaySec > 0) {
+                    sleep($retryDelaySec);
+                }
             }
-        }
-    }
-
-    /** Invoke a typed handler and route any thrown error. */
-    private function invokeTypedHandler(Closure $handler, Context $ctx): void
-    {
-        try {
-            $handler($ctx);
-        } catch (Throwable $e) {
-            $this->handleError($e);
-        }
-    }
-
-    /** Invoke a raw update handler and route any thrown error. */
-    private function invokeRawHandler(Closure $handler, array $raw): void
-    {
-        try {
-            $handler(new RawUpdateContext($this->bot, $raw));
-        } catch (Throwable $e) {
-            $this->handleError($e);
         }
     }
 
@@ -670,11 +824,7 @@ class Dispatcher
     private function runStartHandlers(): void
     {
         foreach ($this->startHandlers as $handler) {
-            try {
-                $handler(new StartContext($this->bot));
-            } catch (Throwable $e) {
-                $this->handleError($e);
-            }
+            $handler(new StartContext($this->bot));
         }
     }
 
@@ -687,8 +837,8 @@ class Dispatcher
                 $task['next_run'] = $now + $task['interval'];
                 try {
                     $task['handler'](new ScheduledTaskContext($this->bot));
-                } catch (Throwable $e) {
-                    $this->handleError($e);
+                } catch (Throwable $error) {
+                    $this->handleError($error);
                 }
             }
         }
@@ -696,12 +846,12 @@ class Dispatcher
     }
 
     /** Dispatch handler errors to a custom handler or STDERR. */
-    private function handleError(Throwable $e): void
+    private function handleError(Throwable $error): void
     {
         if ($this->errorHandler !== null) {
-            ($this->errorHandler)($e);
+            ($this->errorHandler)($error);
         } else {
-            fwrite(STDERR, "[maxoxide] Handler error: {$e->getMessage()}\n");
+            fwrite(STDERR, "[maxoxide] Dispatcher error: {$error->getMessage()}\n");
         }
     }
 }

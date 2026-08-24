@@ -17,12 +17,24 @@ use Maxoxide\Bot;
 use Maxoxide\Context;
 use Maxoxide\Dispatcher;
 use Maxoxide\Filter;
+use Maxoxide\Next;
 use Maxoxide\RawUpdateContext;
 use Maxoxide\ScheduledTaskContext;
 use Maxoxide\StartContext;
 
+final class ExampleState
+{
+    public string $name = 'dispatcher-filters';
+}
+
 $bot = Bot::fromEnv();
-$dp = new Dispatcher($bot);
+$dp = (new Dispatcher($bot))->withState(new ExampleState());
+
+$dp->middleware(static function (Context $ctx, Next $next): void {
+    $started = microtime(true);
+    $next->run($ctx);
+    error_log('[maxoxide] handler seconds: ' . (microtime(true) - $started));
+});
 
 $dp->onStart(static function (StartContext $ctx): void {
     $me = $ctx->bot->getMe();
@@ -48,6 +60,15 @@ $dp->onUpdate(
     }
 );
 
+$dp->onCommand('/say', static function (Context $ctx): void {
+    $message = $ctx->update->message;
+    $state = $ctx->state(ExampleState::class);
+    if ($message !== null && $state instanceof ExampleState) {
+        $text = $ctx->commandArguments() ?? 'Nothing supplied';
+        $ctx->bot->sendTextToChat($message->chatId(), "{$state->name}: {$text}");
+    }
+});
+
 $dp->onUpdate(
     Filter::message()->andFilter(Filter::hasMedia()),
     static function (Context $ctx): void {
@@ -69,6 +90,10 @@ $dp->onUpdate(
 $dp->onUpdate(Filter::unknownUpdate(), static function (Context $ctx): void {
     $type = $ctx->update->updateType() ?? 'unknown';
     error_log("[maxoxide] unsupported update type: {$type}");
+});
+
+$dp->onError(static function (Throwable $error): void {
+    error_log('[maxoxide] dispatcher error: ' . $error->getMessage());
 });
 
 $dp->startPolling();

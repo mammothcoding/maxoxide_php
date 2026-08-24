@@ -12,13 +12,11 @@ use Maxoxide\Callback;
 use Maxoxide\Chat;
 use Maxoxide\ChatAdmin;
 use Maxoxide\ChatAdminPermission;
-use Maxoxide\ChatList;
 use Maxoxide\ChatMember;
 use Maxoxide\ChatMembersList;
 use Maxoxide\ChatStatus;
 use Maxoxide\Dispatcher;
 use Maxoxide\EditChatBody;
-use Maxoxide\EditMyInfoBody;
 use Maxoxide\Filter;
 use Maxoxide\KeyboardPayload;
 use Maxoxide\MarkupElement;
@@ -204,13 +202,6 @@ class TypesTest extends TestCase
         $this->assertSame('https://dev.max.ru', $arr['url']);
     }
 
-    public function testButtonWithIntent(): void
-    {
-        $btn = Button::callback('Delete', 'del', 'negative');
-        $arr = $btn->toArray();
-        $this->assertSame('negative', $arr['intent']);
-    }
-
     // ─── AnswerCallbackBody ───────────────────────────────────────────────────
 
     public function testAnswerCallbackBodyDefaults(): void
@@ -267,7 +258,7 @@ class TypesTest extends TestCase
         $this->assertSame(1, $hits);  // only message_created matched
     }
 
-    public function testDispatcherCommandMatchesPrefix(): void
+    public function testDispatcherCommandMatchesExactFirstToken(): void
     {
         $hits = 0;
         $bot  = $this->createMock(\Maxoxide\Bot::class);
@@ -275,6 +266,7 @@ class TypesTest extends TestCase
         $dp->onCommand('/start', function () use (&$hits) { $hits++; });
 
         $dp->dispatch($this->makeMessageUpdate(1, '/start payload'));
+        $dp->dispatch($this->makeMessageUpdate(1, '/starter'));
         $dp->dispatch($this->makeMessageUpdate(1, '/help'));
 
         $this->assertSame(1, $hits);
@@ -405,21 +397,6 @@ class TypesTest extends TestCase
         $this->assertSame('New Title', $arr['title']);
         $this->assertArrayNotHasKey('description', $arr);
         $this->assertArrayNotHasKey('notify', $arr);
-    }
-
-    public function testEditMyInfoBodySerialization(): void
-    {
-        $body = new EditMyInfoBody();
-        $body->firstName = 'Max';
-        $body->description = 'Bot profile';
-        $body->commands = [new \Maxoxide\BotCommand('live', 'Run live test')];
-
-        $arr = $body->toArray();
-
-        $this->assertSame('Max', $arr['first_name']);
-        $this->assertSame('Bot profile', $arr['description']);
-        $this->assertSame('live', $arr['commands'][0]['name']);
-        $this->assertArrayNotHasKey('last_name', $arr);
     }
 
     // ─── PinMessageBody ───────────────────────────────────────────────────────
@@ -561,6 +538,7 @@ class TypesTest extends TestCase
             'update_type' => 'message_chat_created',
             'timestamp' => 6,
             'chat' => ['chat_id' => 45, 'type' => 'chat'],
+            'message_id' => 'mid_chat_created',
         ]);
         $editedMissing = Update::fromArray([
             'update_type' => 'message_edited',

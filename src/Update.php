@@ -30,6 +30,13 @@ class Update
     public ?Callback $callback = null;
     public ?string $userLocale = null;
 
+    // message_construction_request / message_constructed
+    public ?string $sessionId = null;
+    public ?string $data = null;
+    /** @var mixed */
+    public $input = null;
+    public ?ConstructedMessage $constructedMessage = null;
+
     // bot_started / bot_added / bot_removed / bot_stopped / dialog_* / user_* / chat_title_changed
     public ?User $user = null;
     public ?string $payload = null;
@@ -54,11 +61,21 @@ class Update
     public static function fromArray(array $d): self
     {
         $wireType = isset($d['update_type']) ? (string) $d['update_type'] : null;
-        $timestamp = isset($d['timestamp']) ? (int) $d['timestamp'] : null;
+        $timestamp = isset($d['timestamp']) && is_int($d['timestamp']) ? $d['timestamp'] : null;
         $type = $wireType ?? 'unknown';
         $u = new self($type, $timestamp, $wireType);
+        $knownTypes = [
+            'message_created', 'message_edited', 'message_removed', 'message_callback',
+            'message_construction_request', 'message_constructed', 'bot_started', 'bot_added',
+            'bot_removed', 'bot_stopped', 'dialog_cleared', 'dialog_muted', 'dialog_unmuted',
+            'dialog_removed', 'user_added', 'user_removed', 'chat_title_changed', 'message_chat_created',
+        ];
+        if ($timestamp === null && in_array($type, $knownTypes, true)) {
+            return self::unknown($wireType, null, $d);
+        }
 
-        switch ($type) {
+        try {
+            switch ($type) {
             case 'message_created':
                 if (isset($d['message']) && is_array($d['message'])) {
                     $u->message = Message::fromArray($d['message']);
@@ -76,9 +93,13 @@ class Update
                 break;
 
             case 'message_removed':
-                $u->messageId = isset($d['message_id']) ? (string) $d['message_id'] : null;
-                $u->chatId = isset($d['chat_id']) ? (int) $d['chat_id'] : null;
-                $u->userId = isset($d['user_id']) ? (int) $d['user_id'] : null;
+                if (isset($d['message_id']) && array_key_exists('chat_id', $d) && array_key_exists('user_id', $d)) {
+                    $u->messageId = (string) $d['message_id'];
+                    $u->chatId = (int) $d['chat_id'];
+                    $u->userId = (int) $d['user_id'];
+                } else {
+                    $u = self::unknown($wireType, $timestamp, $d);
+                }
                 break;
 
             case 'message_callback':
@@ -91,9 +112,43 @@ class Update
                 }
                 break;
 
+            case 'message_construction_request':
+                if (
+                    isset($d['user'], $d['session_id'])
+                    && is_array($d['user'])
+                    && array_key_exists('input', $d)
+                ) {
+                    $u->user = User::fromArray($d['user']);
+                    $u->userLocale = isset($d['user_locale']) ? (string) $d['user_locale'] : null;
+                    $u->sessionId = (string) $d['session_id'];
+                    $u->data = isset($d['data']) ? (string) $d['data'] : null;
+                    $u->input = $d['input'];
+                } else {
+                    $u = self::unknown($wireType, $timestamp, $d);
+                }
+                break;
+
+            case 'message_constructed':
+                if (
+                    isset($d['user'], $d['session_id'], $d['message'])
+                    && is_array($d['user'])
+                    && is_array($d['message'])
+                ) {
+                    try {
+                        $u->user = User::fromArray($d['user']);
+                        $u->sessionId = (string) $d['session_id'];
+                        $u->constructedMessage = ConstructedMessage::fromArray($d['message']);
+                    } catch (InvalidResponseException $error) {
+                        $u = self::unknown($wireType, $timestamp, $d);
+                    }
+                } else {
+                    $u = self::unknown($wireType, $timestamp, $d);
+                }
+                break;
+
             case 'bot_started':
-                if (isset($d['user']) && is_array($d['user'])) {
-                    $u->chatId = isset($d['chat_id']) ? (int) $d['chat_id'] : null;
+                if (isset($d['user']) && is_array($d['user']) && array_key_exists('chat_id', $d)) {
+                    $u->chatId = (int) $d['chat_id'];
                     $u->user = User::fromArray($d['user']);
                     $u->payload = isset($d['payload']) ? (string) $d['payload'] : null;
                     $u->userLocale = isset($d['user_locale']) ? (string) $d['user_locale'] : null;
@@ -104,8 +159,8 @@ class Update
 
             case 'bot_added':
             case 'bot_removed':
-                if (isset($d['user']) && is_array($d['user'])) {
-                    $u->chatId = isset($d['chat_id']) ? (int) $d['chat_id'] : null;
+                if (isset($d['user']) && is_array($d['user']) && array_key_exists('chat_id', $d)) {
+                    $u->chatId = (int) $d['chat_id'];
                     $u->user = User::fromArray($d['user']);
                     $u->isChannel = isset($d['is_channel']) ? (bool) $d['is_channel'] : null;
                 } else {
@@ -117,9 +172,12 @@ class Update
             case 'dialog_cleared':
             case 'dialog_unmuted':
             case 'dialog_removed':
-                if (isset($d['user']) && is_array($d['user'])) {
-                    $u->chatId = isset($d['chat_id']) ? (int) $d['chat_id'] : null;
+                if (isset($d['user']) && is_array($d['user']) && array_key_exists('chat_id', $d)) {
+                    $u->chatId = (int) $d['chat_id'];
                     $u->user = User::fromArray($d['user']);
+                    if ($type === 'bot_stopped') {
+                        $u->payload = isset($d['payload']) ? (string) $d['payload'] : null;
+                    }
                     $u->userLocale = isset($d['user_locale']) ? (string) $d['user_locale'] : null;
                 } else {
                     $u = self::unknown($wireType, $timestamp, $d);
@@ -127,8 +185,13 @@ class Update
                 break;
 
             case 'dialog_muted':
-                if (isset($d['user']) && is_array($d['user'])) {
-                    $u->chatId = isset($d['chat_id']) ? (int) $d['chat_id'] : null;
+                if (
+                    isset($d['user'])
+                    && is_array($d['user'])
+                    && array_key_exists('chat_id', $d)
+                    && array_key_exists('muted_until', $d)
+                ) {
+                    $u->chatId = (int) $d['chat_id'];
                     $u->user = User::fromArray($d['user']);
                     $u->mutedUntil = isset($d['muted_until']) ? (int) $d['muted_until'] : null;
                     $u->userLocale = isset($d['user_locale']) ? (string) $d['user_locale'] : null;
@@ -138,8 +201,8 @@ class Update
                 break;
 
             case 'user_added':
-                if (isset($d['user']) && is_array($d['user'])) {
-                    $u->chatId = isset($d['chat_id']) ? (int) $d['chat_id'] : null;
+                if (isset($d['user']) && is_array($d['user']) && array_key_exists('chat_id', $d)) {
+                    $u->chatId = (int) $d['chat_id'];
                     $u->user = User::fromArray($d['user']);
                     $u->inviterId = isset($d['inviter_id']) ? (int) $d['inviter_id'] : null;
                     $u->isChannel = isset($d['is_channel']) ? (bool) $d['is_channel'] : null;
@@ -149,8 +212,8 @@ class Update
                 break;
 
             case 'user_removed':
-                if (isset($d['user']) && is_array($d['user'])) {
-                    $u->chatId = isset($d['chat_id']) ? (int) $d['chat_id'] : null;
+                if (isset($d['user']) && is_array($d['user']) && array_key_exists('chat_id', $d)) {
+                    $u->chatId = (int) $d['chat_id'];
                     $u->user = User::fromArray($d['user']);
                     $u->adminId = isset($d['admin_id']) ? (int) $d['admin_id'] : null;
                     $u->isChannel = isset($d['is_channel']) ? (bool) $d['is_channel'] : null;
@@ -160,8 +223,12 @@ class Update
                 break;
 
             case 'chat_title_changed':
-                if (isset($d['user']) && is_array($d['user'])) {
-                    $u->chatId = isset($d['chat_id']) ? (int) $d['chat_id'] : null;
+                if (
+                    isset($d['user'], $d['title'])
+                    && is_array($d['user'])
+                    && array_key_exists('chat_id', $d)
+                ) {
+                    $u->chatId = (int) $d['chat_id'];
                     $u->user = User::fromArray($d['user']);
                     $u->title = isset($d['title']) ? (string) $d['title'] : null;
                 } else {
@@ -170,7 +237,7 @@ class Update
                 break;
 
             case 'message_chat_created':
-                if (isset($d['chat']) && is_array($d['chat'])) {
+                if (isset($d['chat'], $d['message_id']) && is_array($d['chat'])) {
                     $u->chat = Chat::fromArray($d['chat']);
                     $u->messageId = isset($d['message_id']) ? (string) $d['message_id'] : null;
                     $u->startPayload = isset($d['start_payload']) ? (string) $d['start_payload'] : null;
@@ -179,8 +246,11 @@ class Update
                 }
                 break;
 
-            default:
-                $u = self::unknown($wireType, $timestamp, $d);
+                default:
+                    $u = self::unknown($wireType, $timestamp, $d);
+            }
+        } catch (InvalidResponseException $error) {
+            $u = self::unknown($wireType, $timestamp, $d);
         }
 
         return $u;
@@ -278,10 +348,18 @@ class Callback
     /** Parse callback data from a MAX update. */
     public static function fromArray(array $d): self
     {
+        if (
+            !isset($d['callback_id'], $d['user'])
+            || !is_array($d['user'])
+            || !array_key_exists('timestamp', $d)
+        ) {
+            throw new InvalidResponseException('Callback is missing callback_id, user, or timestamp');
+        }
+
         return new self(
-            (string) ($d['callback_id'] ?? ''),
-            User::fromArray((array) ($d['user'] ?? [])),
-            (int) ($d['timestamp'] ?? 0),
+            (string) $d['callback_id'],
+            User::fromArray($d['user']),
+            (int) $d['timestamp'],
             isset($d['payload']) ? (string) $d['payload'] : null
         );
     }
@@ -304,8 +382,12 @@ class UpdatesResponse
     /** Parse a typed updates response. */
     public static function fromArray(array $d): self
     {
+        if (!isset($d['updates']) || !is_array($d['updates'])) {
+            throw new InvalidResponseException('Updates response is missing updates');
+        }
+
         return new self(
-            array_map(static fn(array $u) => Update::fromArray($u), $d['updates'] ?? []),
+            array_map(static fn(array $u): Update => Update::fromArray($u), $d['updates']),
             isset($d['marker']) ? (int) $d['marker'] : null
         );
     }
@@ -328,8 +410,12 @@ class RawUpdatesResponse
     /** Parse a raw updates response. */
     public static function fromArray(array $d): self
     {
+        if (!isset($d['updates']) || !is_array($d['updates'])) {
+            throw new InvalidResponseException('Raw updates response is missing updates');
+        }
+
         $updates = [];
-        foreach ((array) ($d['updates'] ?? []) as $update) {
+        foreach ($d['updates'] as $update) {
             if (is_array($update)) {
                 $updates[] = $update;
             }

@@ -2,6 +2,78 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.0] - 2026-08-24
+
+### EN
+
+#### Release summary
+
+This major release aligns the synchronous PHP SDK with Rust `maxoxide` 3.0.0. It adds a production client builder, structured transport errors, bounded uploads and webhooks, the expanded update/API model, Mini App validation, and an independent experimental Digital ID client while retaining PHP 7.4 support and zero third-party runtime dependencies.
+
+#### Breaking changes
+
+- Replaced the single API-shaped failure contract with an exception hierarchy rooted at `MaxException`: `ApiException`, `TransportException`, `SerializationException`, `ConfigurationException`, `ValidationException`, `InvalidResponseException`, `CancelledException`, and `MiniAppValidationException`. Use `ApiException::getStatus()` and `getMaxCode()` instead of the removed `getApiCode()`.
+- `getMe()` now returns strict `BotInfo`.
+- Removed obsolete `editMyInfo()`, `EditMyInfoBody`, `getChats()`, `ChatList`, `ButtonIntent`, and the outgoing button `intent` field.
+- `setMyCommands()` now follows `PATCH /me/commands`, enforces the 32-command limit, and returns `BotCommands`.
+- Dispatcher command matching is token-exact instead of prefix-based. `/start` no longer matches `/starter`.
+- `Dispatcher::dispatch()` and `dispatchRaw()` now propagate handler failures. Long polling routes them through `onError()`; webhook delivery returns HTTP 500.
+- Response parsing is stricter for required fields. Malformed known updates fall back to an unknown update instead of creating partial typed objects.
+
+#### Added
+
+- Added `Bot::builder()` with base URL, request/connect/upload timeouts, explicit proxy/no-proxy, allowlisted cURL options, additional CA files, local rate limits, and retry policy.
+- Added safe relative `Bot::execute()` requests and structured API errors with bounded raw diagnostics and numeric `Retry-After` support.
+- Added deterministic system + embedded Russian + optional custom CA assembly without runtime network access.
+- Added comments CRUD, HTML and long-text helpers, construction updates, bot-stopped payload, message constructor/stat fields, optional command descriptions, and outgoing sticker/contact/location/share attachments.
+- Added `UploadOptions` and `UploadProgress`. File multipart uses `CURLFile`; token-backed files use resumable `Content-Range` chunks with active-chunk retry, progress, timeout, and callable cancellation. Byte uploads remain memory-backed.
+- Added dispatcher middleware through `Next`, class-keyed object state, `Context::commandArguments()`, construction-event handlers, and `DispatcherShutdown`.
+- Added a bounded 1 MiB `WebhookReceiver` with constant-time digest comparison, object-only JSON, and explicit `200/400/401/405/413/500` outcomes.
+- Added `MiniAppValidator`, typed launch data, duplicate-key rejection, freshness checks, and contact signature validation.
+- Added the experimental independent `DigitalIdClient` for partner-defined age-verification payloads with separate credentials and network settings.
+- Added paired English/Russian guides and a dedicated real-API validation guide. The live harness accepts protected environment credentials, cleans up its generated upload file, and exits non-zero after failed checks.
+
+#### Security
+
+- TLS peer and host verification can no longer be overridden through custom cURL options.
+- Bot credentials are never sent to signed upload URLs or Digital ID endpoints.
+- Upload filenames, MIME values, endpoint URLs, Bot API paths, proxy settings, webhook secrets, and Mini App signatures are validated before use.
+
+### RU
+
+#### Кратко о релизе
+
+Этот major release синхронизирует synchronous PHP SDK с Rust `maxoxide` 3.0.0. Добавлены production builder клиента, структурированные transport errors, bounded uploads/webhooks, расширенная API/update модель, проверка Mini Apps и независимый экспериментальный Digital ID client. Сохраняются PHP 7.4 и отсутствие сторонних runtime-зависимостей.
+
+#### Ломающие изменения
+
+- Один API-shaped тип ошибки заменён иерархией от `MaxException`: `ApiException`, `TransportException`, `SerializationException`, `ConfigurationException`, `ValidationException`, `InvalidResponseException`, `CancelledException`, `MiniAppValidationException`. Вместо удалённого `getApiCode()` используйте `ApiException::getStatus()` и `getMaxCode()`.
+- `getMe()` теперь возвращает строгий `BotInfo`.
+- Удалены устаревшие `editMyInfo()`, `EditMyInfoBody`, `getChats()`, `ChatList`, `ButtonIntent` и поле `intent` исходящих кнопок.
+- `setMyCommands()` следует контракту `PATCH /me/commands`, проверяет лимит 32 команд и возвращает `BotCommands`.
+- Команды Dispatcher сравниваются по точному token, а не prefix. `/start` больше не соответствует `/starter`.
+- `Dispatcher::dispatch()` и `dispatchRaw()` пробрасывают handler failures. Long polling передаёт их в `onError()`, webhook отвечает HTTP 500.
+- Обязательные response fields разбираются строже. Некорректный известный update становится unknown update, а не частично заполненным typed object.
+
+#### Добавлено
+
+- Добавлен `Bot::builder()` с base URL, request/connect/upload timeouts, explicit proxy/no-proxy, allowlisted cURL options, additional CA, local rate limits и retry policy.
+- Добавлен безопасный `Bot::execute()` для relative paths и structured API errors с bounded raw diagnostics и numeric `Retry-After`.
+- Добавлена детерминированная сборка system + embedded Russian + optional custom CA без runtime network access.
+- Добавлены comments CRUD, HTML/long-text helpers, construction updates, payload `bot_stopped`, constructor/stat message fields, optional command descriptions и исходящие sticker/contact/location/share attachments.
+- Добавлены `UploadOptions` и `UploadProgress`. File multipart использует `CURLFile`; при token файл отправляется resumable `Content-Range` chunks с retry только активного chunk, progress, timeout и callable cancellation. Bytes остаются memory-backed.
+- Добавлены dispatcher middleware через `Next`, object state по имени класса, `Context::commandArguments()`, handlers construction events и `DispatcherShutdown`.
+- Добавлен bounded 1 MiB `WebhookReceiver` с constant-time сравнением digest, object-only JSON и явными статусами `200/400/401/405/413/500`.
+- Добавлены `MiniAppValidator`, typed launch data, duplicate-key rejection, freshness checks и проверка contact signature.
+- Добавлен экспериментальный независимый `DigitalIdClient` для partner-defined age-verification payloads с отдельными credentials и network settings.
+- Добавлены парные English/Russian guides и отдельное руководство по проверке реального API. Live harness принимает credentials из защищённого environment, удаляет созданный upload file и завершается с ненулевым кодом после неуспешных проверок.
+
+#### Безопасность
+
+- TLS peer/host verification больше нельзя переопределить через custom cURL options.
+- Bot credentials никогда не отправляются на signed upload URLs и Digital ID endpoints.
+- Upload filenames, MIME, endpoint URLs, Bot API paths, proxy settings, webhook secrets и Mini App signatures валидируются до использования.
+
 ## [2.3.0] - 2026-07-13
 
 ### EN

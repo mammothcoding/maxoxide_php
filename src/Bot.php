@@ -15,23 +15,35 @@ namespace Maxoxide;
  */
 class Bot
 {
-    private const BASE_URL = 'https://platform-api2.max.ru';
-    private const CA_FETCH_TIMEOUT_SEC = 10;
-    private const RUSSIAN_TRUSTED_ROOT_CA_URL = 'https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt';
+    public const DEFAULT_BASE_URL = 'https://platform-api2.max.ru';
 
     private string $token;
-    private int    $timeoutSec;
+    private int $timeoutSec;
+    private BotConfiguration $configuration;
+    private CurlExecutor $http;
 
-    private static ?string $caInfoPath = null;
-    private static bool $caInfoPrepared = false;
-
+    /** Create a Bot with secure defaults and an optional API timeout. */
     public function __construct(string $token, int $timeoutSec = 30)
     {
-        if ($token === '') {
-            throw new \InvalidArgumentException('Bot token must not be empty');
-        }
-        $this->token      = $token;
-        $this->timeoutSec = $timeoutSec;
+        $configuration = new BotConfiguration($token);
+        $configuration->requestTimeoutSec = $timeoutSec;
+        $configuration->validate();
+        $this->initialize($configuration);
+    }
+
+    /** Start configuring a Bot with secure production defaults. */
+    public static function builder(string $token): BotBuilder
+    {
+        return new BotBuilder($token);
+    }
+
+    /** @internal Build a Bot from a validated normalized configuration. */
+    public static function fromConfiguration(BotConfiguration $configuration): self
+    {
+        $bot = new self($configuration->token, $configuration->requestTimeoutSec);
+        $bot->initialize($configuration);
+
+        return $bot;
     }
 
     /** Create a Bot reading the token from the MAX_BOT_TOKEN environment variable. */
@@ -39,9 +51,31 @@ class Bot
     {
         $token = getenv('MAX_BOT_TOKEN');
         if ($token === false || $token === '') {
-            throw new \RuntimeException('MAX_BOT_TOKEN environment variable is not set');
+            throw new ConfigurationException('MAX_BOT_TOKEN environment variable is not set');
         }
         return new self($token);
+    }
+
+    /** Return the configured bot token. */
+    public function token(): string
+    {
+        return $this->token;
+    }
+
+    /** Return the normalized Bot API base URL. */
+    public function baseUrl(): string
+    {
+        return $this->configuration->baseUrl;
+    }
+
+    /**
+     * Execute an arbitrary relative Bot API request.
+     *
+     * @return mixed Decoded JSON without automatic message unwrapping.
+     */
+    public function execute(string $method, string $path, array $query = [], ?array $body = null)
+    {
+        return $this->http->request($method, $path, $query, $body);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -49,15 +83,9 @@ class Bot
     // ─────────────────────────────────────────────────────────────────────────
 
     /** GET /me — Returns info about the current bot. */
-    public function getMe(): User
+    public function getMe(): BotInfo
     {
-        return User::fromArray($this->get('/me'));
-    }
-
-    /** PATCH /me — Edit the current bot's profile, commands, or avatar. */
-    public function editMyInfo(EditMyInfoBody $body): User
-    {
-        return User::fromArray($this->patch('/me', $body->toArray()));
+        return BotInfo::fromArray($this->get('/me'));
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -131,6 +159,39 @@ class Bot
         return $this->sendMessageToUser($userId, NewMessageBody::text($text)->withFormat('markdown'));
     }
 
+    /** Convenience: send an HTML-formatted message to a chat by chatId. */
+    public function sendHtmlToChat(int $chatId, string $text): Message
+    {
+        return $this->sendMessageToChat($chatId, NewMessageBody::text($text)->withFormat(MessageFormat::HTML));
+    }
+
+    /** Convenience: send an HTML-formatted message to a user by global MAX userId. */
+    public function sendHtmlToUser(int $userId, string $text): Message
+    {
+        return $this->sendMessageToUser($userId, NewMessageBody::text($text)->withFormat(MessageFormat::HTML));
+    }
+
+    /** Send arbitrary-length plain text as consecutive 4000-character messages. */
+    public function sendLongTextToChat(int $chatId, string $text): array
+    {
+        return $this->sendLongFormattedTextToChat($chatId, $text, null);
+    }
+
+    /** Send arbitrary-length formatted text as consecutive 4000-character messages. */
+    public function sendLongFormattedTextToChat(int $chatId, string $text, ?string $format): array
+    {
+        $messages = [];
+        foreach (self::splitMessageText($text, 4000) as $part) {
+            $body = NewMessageBody::text($part);
+            if ($format !== null) {
+                $body->withFormat($format);
+            }
+            $messages[] = $this->sendMessageToChat($chatId, $body);
+        }
+
+        return $messages;
+    }
+
     /**
      * POST /messages — Shared sender for chat_id and user_id recipients.
      *
@@ -139,6 +200,12 @@ class Bot
      */
     private function sendMessage(array $recipientQuery, NewMessageBody $body, ?SendMessageOptions $options = null): Message
     {
+        $body->validate();
+        if (isset($recipientQuery['chat_id'])) {
+            $this->acquireMessageLimit('send', 'chat:' . (string) $recipientQuery['chat_id']);
+        } else {
+            $this->acquireMessageLimit('send', 'user:' . (string) $recipientQuery['user_id']);
+        }
         if ($options !== null) {
             $recipientQuery = array_merge($recipientQuery, $options->toQueryArray());
         }
@@ -151,6 +218,9 @@ class Bot
     /** PUT /messages — Edit an existing message. */
     public function editMessage(string $messageId, NewMessageBody $body): SimpleResult
     {
+        $body->validate();
+        $this->acquireMessageLimit('edit', $messageId);
+
         return SimpleResult::fromArray(
             $this->put('/messages', $body->toArray(), ['message_id' => $messageId])
         );
@@ -159,6 +229,8 @@ class Bot
     /** DELETE /messages — Delete a message. */
     public function deleteMessage(string $messageId): SimpleResult
     {
+        $this->acquireMessageLimit('delete', $messageId);
+
         return SimpleResult::fromArray(
             $this->delete('/messages', ['message_id' => $messageId])
         );
@@ -167,7 +239,9 @@ class Bot
     /** GET /messages/{messageId} — Get a single message by ID. */
     public function getMessage(string $messageId): Message
     {
-        return $this->parseMessage($this->get("/messages/{$messageId}"));
+        self::requireNonEmptyId('message_id', $messageId);
+
+        return $this->parseMessage($this->get('/messages/' . self::percentEncodePathSegment($messageId)));
     }
 
     /**
@@ -209,28 +283,96 @@ class Bot
     /** POST /answers — Respond to an inline button callback. */
     public function answerCallback(AnswerCallbackBody $body): SimpleResult
     {
+        if ($body->message !== null) {
+            $body->message->validate();
+        }
+        $this->acquireMessageLimit('callback', $body->callbackId);
+
         return SimpleResult::fromArray(
             $this->post('/answers', $body->toArray(), ['callback_id' => $body->callbackId])
         );
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Chats
+    // Comments (currently marked unavailable by MAX)
     // ─────────────────────────────────────────────────────────────────────────
 
-    /**
-     * GET /chats — Get all group chats the bot is a member of.
-     *
-     * @deprecated 2.3.0 MAX no longer supports GET /chats. Persist chat IDs
-     *             from updates and use chat-ID-based methods instead.
-     */
-    public function getChats(?int $count = null, ?int $marker = null): ChatList
+    /** GET /messages/{messageId}/comments — Get comments for a channel post. */
+    public function getComments(string $messageId, ?GetCommentsOptions $options = null): CommentList
     {
-        $q = [];
-        if ($count  !== null) { $q['count']  = $count;  }
-        if ($marker !== null) { $q['marker'] = $marker; }
-        return ChatList::fromArray($this->get('/chats', $q));
+        self::requireNonEmptyId('message_id', $messageId);
+        $query = $options !== null ? $options->toQueryArray() : [];
+
+        return CommentList::fromArray($this->get(
+            '/messages/' . self::percentEncodePathSegment($messageId) . '/comments',
+            $query
+        ));
     }
+
+    /** GET /messages/{messageId}/comments/{commentId} — Get one comment. */
+    public function getComment(string $messageId, string $commentId): CommentMessage
+    {
+        self::requireNonEmptyId('message_id', $messageId);
+        self::requireNonEmptyId('comment_id', $commentId);
+
+        return CommentMessage::fromArray($this->get(
+            '/messages/' . self::percentEncodePathSegment($messageId)
+            . '/comments/' . self::percentEncodePathSegment($commentId)
+        ));
+    }
+
+    /** POST /messages/{messageId}/comments — Add a comment to a channel post. */
+    public function createComment(
+        string $messageId,
+        NewCommentBody $body,
+        ?bool $disableLinkPreview = null
+    ): CommentMessage {
+        self::requireNonEmptyId('message_id', $messageId);
+        $body->validate();
+        $this->acquireMessageLimit('comment', $messageId);
+        $query = [];
+        if ($disableLinkPreview !== null) {
+            $query['disable_link_preview'] = $disableLinkPreview ? 'true' : 'false';
+        }
+
+        return CommentMessage::fromArray($this->post(
+            '/messages/' . self::percentEncodePathSegment($messageId) . '/comments',
+            $body->toArray(),
+            $query
+        ));
+    }
+
+    /** PUT /messages/{messageId}/comments — Edit a comment. */
+    public function editComment(string $messageId, string $commentId, NewCommentBody $body): SimpleResult
+    {
+        self::requireNonEmptyId('message_id', $messageId);
+        self::requireNonEmptyId('comment_id', $commentId);
+        $body->validate();
+        $this->acquireMessageLimit('comment', $messageId);
+
+        return SimpleResult::fromArray($this->put(
+            '/messages/' . self::percentEncodePathSegment($messageId) . '/comments',
+            $body->toArray(),
+            ['comment_id' => $commentId]
+        ));
+    }
+
+    /** DELETE /messages/{messageId}/comments — Delete a comment. */
+    public function deleteComment(string $messageId, string $commentId): SimpleResult
+    {
+        self::requireNonEmptyId('message_id', $messageId);
+        self::requireNonEmptyId('comment_id', $commentId);
+        $this->acquireMessageLimit('comment', $messageId);
+
+        return SimpleResult::fromArray($this->delete(
+            '/messages/' . self::percentEncodePathSegment($messageId) . '/comments',
+            ['comment_id' => $commentId]
+        ));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Chats
+    // ─────────────────────────────────────────────────────────────────────────
 
     /** GET /chats/{chatId} — Get info about a specific chat. */
     public function getChat(int $chatId): Chat
@@ -256,8 +398,8 @@ class Bot
         foreach ($candidates as $candidate) {
             try {
                 return Chat::fromArray($this->get('/chats/' . self::percentEncodePathSegment($candidate)));
-            } catch (MaxException $e) {
-                if ($e->getApiCode() !== 404) {
+            } catch (ApiException $e) {
+                if ($e->getStatus() !== 404) {
                     throw $e;
                 }
                 $lastError = $e;
@@ -268,7 +410,14 @@ class Bot
         if ($lastError !== null) {
             $message = $lastError->getMessage();
         }
-        throw new MaxException($message . '. Tried variants: ' . implode(', ', $candidates), 404, $lastError);
+        throw new ApiException(
+            404,
+            null,
+            $message . '. Tried variants: ' . implode(', ', $candidates),
+            null,
+            null,
+            $lastError
+        );
     }
 
     /** PATCH /chats/{chatId} — Edit chat title/description. */
@@ -560,6 +709,8 @@ class Bot
     /** POST /uploads — Get an upload URL for a given file type. */
     public function getUploadUrl(string $type): UploadEndpoint
     {
+        self::validateUploadType($type);
+
         return UploadEndpoint::fromArray($this->post('/uploads', [], ['type' => $type]));
     }
 
@@ -582,14 +733,22 @@ class Bot
      */
     public function uploadFile(string $type, string $path, string $filename, string $mime): string
     {
-        if (!is_readable($path)) {
-            throw new MaxException("File not readable: {$path}");
-        }
-        $bytes = file_get_contents($path);
-        if ($bytes === false) {
-            throw new MaxException("Failed to read file: {$path}");
-        }
-        return $this->uploadBytes($type, $bytes, $filename, $mime);
+        return $this->uploadFileWithOptions($type, $path, $filename, $mime, new UploadOptions());
+    }
+
+    /** Upload a file with explicit progress, cancellation, timeout, and chunk controls. */
+    public function uploadFileWithOptions(
+        string $type,
+        string $path,
+        string $filename,
+        string $mime,
+        UploadOptions $options
+    ): string {
+        $options->validate();
+        $endpoint = $this->getUploadUrl($type);
+        $body = $this->uploadFileToEndpointBody($endpoint, $path, $filename, $mime, $options);
+
+        return $this->tokenFromUploadResponse($endpoint, $body, $type);
     }
 
     /**
@@ -600,6 +759,7 @@ class Bot
     public function uploadBytes(string $type, string $bytes, string $filename, string $mime): string
     {
         $endpoint = $this->getUploadUrl($type);
+
         return $this->uploadBytesToEndpoint($endpoint, $bytes, $filename, $mime, $type);
     }
 
@@ -791,15 +951,17 @@ class Bot
         string $mime,
         ?string $text
     ): Message {
-        if (!is_readable($path)) {
-            throw new MaxException("File not readable: {$path}");
-        }
-        $bytes = file_get_contents($path);
-        if ($bytes === false) {
-            throw new MaxException("Failed to read file: {$path}");
-        }
+        $endpoint = $this->getUploadUrl($uploadType);
+        $body = $this->uploadFileToEndpointBody(
+            $endpoint,
+            $path,
+            $filename,
+            $mime,
+            new UploadOptions()
+        );
+        $attachment = $this->attachmentFromUploadResponse($endpoint, $body, $uploadType);
 
-        return $this->uploadBytesAndSend($recipientType, $recipientId, $uploadType, $bytes, $filename, $mime, $text);
+        return $this->sendUploadedAttachment($recipientType, $recipientId, $attachment, $text);
     }
 
     /**
@@ -846,12 +1008,182 @@ class Bot
         return $this->attachmentFromUploadResponse($endpoint, $body, $uploadType);
     }
 
+    /** Stream or chunk one local file to an already-issued upload endpoint. */
+    private function uploadFileToEndpointBody(
+        UploadEndpoint $endpoint,
+        string $path,
+        string $filename,
+        string $mime,
+        UploadOptions $options
+    ): string {
+        $options->validate();
+        $total = self::validateUploadFile($path);
+        self::validateUploadFilename($filename);
+        self::validateUploadMime($mime);
+        self::validateUploadUrl($endpoint->url);
+        $this->throwIfUploadCancelled($options);
+
+        if ($endpoint->token !== null) {
+            $this->uploadFileByRanges($endpoint, $path, $filename, $total, $options);
+            $body = '';
+        } else {
+            $body = $this->uploadFileMultipart($endpoint, $path, $filename, $mime, $total, $options);
+        }
+
+        return $body;
+    }
+
+    /** Upload a local file as multipart/form-data without loading it into PHP memory. */
+    private function uploadFileMultipart(
+        UploadEndpoint $endpoint,
+        string $path,
+        string $filename,
+        string $mime,
+        int $total,
+        UploadOptions $options
+    ): string {
+        $transfer = null;
+        if ($options->needsTransferCallback()) {
+            $transfer = static function (
+                $unusedHandle,
+                float $downloadTotal,
+                float $downloaded,
+                float $uploadTotal,
+                float $uploaded
+            ) use ($options, $total): int {
+                if ($options->isCancelled()) {
+                    return 1;
+                }
+                if ($uploadTotal > 0.0) {
+                    $options->report((int) floor($uploaded / $uploadTotal * $total), $total);
+                }
+
+                return 0;
+            };
+        }
+
+        try {
+            $response = $this->http->send(
+                'POST',
+                $endpoint->url,
+                [],
+                ['data' => new \CURLFile($path, $mime, $filename)],
+                $options->timeoutOr($this->configuration->uploadTimeoutSec),
+                $transfer
+            );
+        } catch (TransportException $error) {
+            if ($options->isCancelled()) {
+                throw new CancelledException('Upload was cancelled', 0, $error);
+            }
+            throw $error;
+        }
+
+        $body = self::parseUploadResponse($response);
+        $options->report($total, $total);
+
+        return $body;
+    }
+
+    /** Upload a token-backed file as sequential raw Content-Range chunks. */
+    private function uploadFileByRanges(
+        UploadEndpoint $endpoint,
+        string $path,
+        string $filename,
+        int $total,
+        UploadOptions $options
+    ): void {
+        $stream = fopen($path, 'rb');
+        if ($stream === false) {
+            throw new MaxException("Failed to open file: {$path}");
+        }
+
+        $offset = 0;
+        try {
+            while ($offset < $total) {
+                $this->throwIfUploadCancelled($options);
+                $bytesToRead = min($total - $offset, $options->getChunkSize());
+                $chunk = self::readUploadChunk($stream, $bytesToRead, $path);
+                $end = $offset + strlen($chunk) - 1;
+                $this->uploadRangeChunk($endpoint, $filename, $chunk, $offset, $end, $total, $options);
+                $offset = $end + 1;
+                $options->report($offset, $total);
+            }
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    /** Send one resumable chunk, retrying only this chunk after temporary failures. */
+    private function uploadRangeChunk(
+        UploadEndpoint $endpoint,
+        string $filename,
+        string $chunk,
+        int $offset,
+        int $end,
+        int $total,
+        UploadOptions $options
+    ): void {
+        $headers = [
+            "Content-Disposition: attachment; filename=\"{$filename}\"",
+            "Content-Range: bytes {$offset}-{$end}/{$total}",
+            'Content-Type: application/x-binary; charset=x-user-defined',
+            "X-File-Name: {$filename}",
+            'X-Uploading-Mode: parallel',
+        ];
+        $lastError = null;
+
+        for ($attempt = 0; $attempt < $options->getMaxChunkAttempts(); $attempt++) {
+            $this->throwIfUploadCancelled($options);
+            $transfer = $options->needsTransferCallback()
+                ? static function (
+                    $unusedHandle,
+                    $downloadTotal,
+                    $downloaded,
+                    $uploadTotal,
+                    $uploaded
+                ) use ($options): int {
+                    return $options->isCancelled() ? 1 : 0;
+                }
+                : null;
+
+            try {
+                $response = $this->http->send(
+                    'POST',
+                    $endpoint->url,
+                    $headers,
+                    $chunk,
+                    $options->timeoutOr($this->configuration->uploadTimeoutSec),
+                    $transfer
+                );
+                self::parseUploadResponse($response);
+                $lastError = null;
+                break;
+            } catch (TransportException | ApiException $error) {
+                if ($options->isCancelled()) {
+                    throw new CancelledException('Upload was cancelled', 0, $error);
+                }
+
+                $hasNextAttempt = $attempt + 1 < $options->getMaxChunkAttempts();
+                if (!$hasNextAttempt || !self::isRetryableUploadError($error)) {
+                    throw $error;
+                }
+                $lastError = $error;
+                $delayMs = $options->getInitialRetryDelayMs() * (2 ** min($attempt, 16));
+                $this->sleepOrCancelUpload($delayMs, $options);
+            }
+        }
+
+        if ($lastError !== null) {
+            throw $lastError;
+        }
+    }
+
     /** POST raw bytes as multipart/form-data to a MAX upload endpoint. */
     private function uploadBytesToEndpointBody(UploadEndpoint $endpoint, string $bytes, string $filename, string $mime): string
     {
-        if ($endpoint->url === '') {
-            throw new MaxException('No upload URL in response');
-        }
+        self::validateUploadUrl($endpoint->url);
+        self::validateUploadFilename($filename);
+        self::validateUploadMime($mime);
 
         $boundary = '----MaxoxideBoundary' . bin2hex(random_bytes(8));
         $body = "--{$boundary}\r\n";
@@ -860,30 +1192,146 @@ class Bot
         $body .= $bytes;
         $body .= "\r\n--{$boundary}--\r\n";
 
-        $ch = curl_init($endpoint->url);
-        $this->applyCurlCaOptions($ch);
-        curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, $this->timeoutSec);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, [
-            "Content-Type: multipart/form-data; boundary={$boundary}",
-            'Content-Length: ' . strlen($body),
-        ]);
+        $response = $this->http->send(
+            'POST',
+            $endpoint->url,
+            [
+                "Content-Type: multipart/form-data; boundary={$boundary}",
+                'Content-Length: ' . strlen($body),
+            ],
+            $body,
+            $this->configuration->uploadTimeoutSec
+        );
 
-        $raw = curl_exec($ch);
-        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $err = curl_error($ch);
-        curl_close($ch);
+        return self::parseUploadResponse($response);
+    }
 
-        if ($raw === false) {
-            throw new MaxException("Upload cURL error: {$err}");
-        }
-        if ($status < 200 || $status >= 300) {
-            throw new MaxException("Upload HTTP error {$status}: {$raw}", $status);
+    /** Return a successful upload body or throw its structured API error. */
+    private static function parseUploadResponse(CurlResponse $response): string
+    {
+        if ($response->status < 200 || $response->status >= 300) {
+            throw CurlExecutor::apiException($response);
         }
 
-        return (string) $raw;
+        return $response->body;
+    }
+
+    /** Return true for upload transport, rate-limit, and temporary server failures. */
+    private static function isRetryableUploadError(MaxException $error): bool
+    {
+        return $error instanceof TransportException
+            || ($error instanceof ApiException && ($error->isRateLimited() || $error->isServerError()));
+    }
+
+    /** Stop immediately when the caller's cancellation callback requests it. */
+    private function throwIfUploadCancelled(UploadOptions $options): void
+    {
+        if ($options->isCancelled()) {
+            throw new CancelledException('Upload was cancelled');
+        }
+    }
+
+    /** Wait for a chunk retry while checking cancellation at short intervals. */
+    private function sleepOrCancelUpload(int $delayMs, UploadOptions $options): void
+    {
+        $remainingUs = max($delayMs, 0) * 1000;
+        while ($remainingUs > 0) {
+            $this->throwIfUploadCancelled($options);
+            $sleepUs = min($remainingUs, 50000);
+            usleep($sleepUs);
+            $remainingUs -= $sleepUs;
+        }
+        $this->throwIfUploadCancelled($options);
+    }
+
+    /** Read one exact file chunk or fail when the file changes during upload. */
+    private static function readUploadChunk($stream, int $length, string $path): string
+    {
+        $chunk = '';
+        while (strlen($chunk) < $length && !feof($stream)) {
+            $part = fread($stream, $length - strlen($chunk));
+            if ($part === false) {
+                throw new MaxException("Failed to read file: {$path}");
+            }
+            if ($part === '') {
+                break;
+            }
+            $chunk .= $part;
+        }
+        if (strlen($chunk) !== $length) {
+            throw new MaxException("File changed while it was being uploaded: {$path}");
+        }
+
+        return $chunk;
+    }
+
+    /** Validate that an upload path points to a readable, non-empty regular file. */
+    private static function validateUploadFile(string $path): int
+    {
+        if (!is_file($path)) {
+            throw new ValidationException('path', 'value does not point to a file');
+        }
+        if (!is_readable($path)) {
+            throw new ValidationException('path', 'file is not readable');
+        }
+        $size = filesize($path);
+        if ($size === false) {
+            throw new MaxException("Failed to read file metadata: {$path}");
+        }
+        if ($size === 0) {
+            throw new ValidationException('path', 'file is empty');
+        }
+
+        return $size;
+    }
+
+    /** Reject filenames that could inject multipart or resumable-upload headers. */
+    private static function validateUploadFilename(string $filename): void
+    {
+        if ($filename === '') {
+            throw new ValidationException('filename', 'value is empty');
+        }
+        if (preg_match('/[\x00-\x1F\x7F"\\\\]/', $filename) === 1) {
+            throw new ValidationException(
+                'filename',
+                'must not contain control characters, quotes, or backslashes'
+            );
+        }
+    }
+
+    /** Reject empty or unsafe MIME values before cURL writes multipart headers. */
+    private static function validateUploadMime(string $mime): void
+    {
+        $pattern = '~^[A-Za-z0-9][A-Za-z0-9!#$&^_.+\-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+\-]*(?:\s*;\s*[^;\x00-\x1F\x7F]+)*$~D';
+        if (preg_match($pattern, $mime) !== 1) {
+            throw new ValidationException('mime', 'must be a valid MIME type without control characters');
+        }
+    }
+
+    /** Validate an absolute signed upload URL without exposing the Bot token. */
+    private static function validateUploadUrl(string $url): void
+    {
+        $parts = parse_url($url);
+        $scheme = is_array($parts) && isset($parts['scheme']) ? strtolower((string) $parts['scheme']) : '';
+        $host = is_array($parts) && isset($parts['host']) ? strtolower(trim((string) $parts['host'], '[]')) : '';
+        $localHosts = ['localhost', '127.0.0.1', '::1'];
+        if (!is_array($parts) || $host === '' || ($scheme !== 'https' && !($scheme === 'http' && in_array($host, $localHosts, true)))) {
+            throw new InvalidResponseException('Upload URL must use HTTPS unless it targets localhost');
+        }
+        if (isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment'])) {
+            throw new InvalidResponseException('Upload URL must not contain credentials or a fragment');
+        }
+        if (preg_match('/[\x00-\x1F\x7F]/', $url) === 1) {
+            throw new InvalidResponseException('Upload URL contains control characters');
+        }
+    }
+
+    /** Reject values outside the four upload types accepted by MAX. */
+    private static function validateUploadType(string $type): void
+    {
+        if (!in_array($type, [UploadType::IMAGE, UploadType::VIDEO, UploadType::AUDIO, UploadType::FILE], true)) {
+            throw new ValidationException('type', 'must be image, video, audio, or file');
+        }
     }
 
     /** Build a NewAttachment from a multipart upload response. */
@@ -962,52 +1410,35 @@ class Bot
         NewAttachment $attachment,
         ?string $text
     ): Message {
-        $retryDelaysUs = [0, 500000, 1000000, 2000000, 4000000, 8000000];
-        foreach ($retryDelaysUs as $index => $delayUs) {
-            if ($delayUs > 0) {
-                usleep($delayUs);
+        $body = NewMessageBody::textOpt($text)->withAttachment($attachment);
+        $message = $recipientType === 'chat'
+            ? $this->sendMessageToChat($recipientId, $body)
+            : $this->sendMessageToUser($recipientId, $body);
+
+        return $message;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Bot commands
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /** @param BotCommand[] $commands */
+    public function setMyCommands(array $commands): BotCommands
+    {
+        if (count($commands) > 32) {
+            throw new ValidationException('commands', 'must not contain more than 32 items');
+        }
+        foreach ($commands as $command) {
+            if (!$command instanceof BotCommand) {
+                throw new ValidationException('commands', 'must contain BotCommand instances');
             }
-
-            try {
-                $body = NewMessageBody::textOpt($text)->withAttachment($attachment);
-                if ($recipientType === 'chat') {
-                    return $this->sendMessageToChat($recipientId, $body);
-                }
-
-                return $this->sendMessageToUser($recipientId, $body);
-            } catch (MaxException $e) {
-                if (!$this->isAttachmentNotProcessedError($e) || $index === count($retryDelaysUs) - 1) {
-                    throw $e;
-                }
+            if ($command->name === '') {
+                throw new ValidationException('commands.name', 'value is empty');
             }
         }
 
-        throw new MaxException('Failed to send uploaded attachment');
-    }
-
-    /** Return true when MAX reports an uploaded attachment is not processed yet. */
-    private function isAttachmentNotProcessedError(MaxException $e): bool
-    {
-        return strpos($e->getMessage(), '.not.processed') !== false;
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Bot commands (experimental)
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /**
-     * Attempt to set the list of commands shown to users.
-     *
-     * NOTE: the public MAX REST docs do not list a write endpoint for bot
-     * commands. Live POST /me/commands requests return 404. Kept for
-     * future MAX platform support.
-     *
-     * @param BotCommand[] $commands
-     */
-    public function setMyCommands(array $commands): SimpleResult
-    {
-        return SimpleResult::fromArray(
-            $this->post('/me/commands', ['commands' => array_map(
+        return BotCommands::fromArray(
+            $this->patch('/me/commands', ['commands' => array_map(
                 static fn(BotCommand $c) => $c->toArray(), $commands
             )])
         );
@@ -1016,6 +1447,38 @@ class Bot
     // ─────────────────────────────────────────────────────────────────────────
     // Internal HTTP helpers
     // ─────────────────────────────────────────────────────────────────────────
+
+    /** Acquire a documented per-operation, per-resource permit. */
+    private function acquireMessageLimit(string $operation, string $key): void
+    {
+        $this->http->getRateLimiters()->acquireRecipient($operation, $key);
+    }
+
+    /** Split text by Unicode code points without requiring ext-mbstring. */
+    private static function splitMessageText(string $text, int $maxCharacters): array
+    {
+        if ($maxCharacters < 1) {
+            throw new ValidationException('max_characters', 'must be greater than zero');
+        }
+        if ($text === '') {
+            return [''];
+        }
+
+        $characters = preg_split('//u', $text, -1, PREG_SPLIT_NO_EMPTY);
+        if ($characters === false) {
+            throw new ValidationException('text', 'must contain valid UTF-8');
+        }
+
+        return array_map(static fn(array $chunk): string => implode('', $chunk), array_chunk($characters, $maxCharacters));
+    }
+
+    /** Reject an empty identifier before it is inserted into a URL or query. */
+    private static function requireNonEmptyId(string $field, string $value): void
+    {
+        if ($value === '') {
+            throw new ValidationException($field, 'value is empty');
+        }
+    }
 
     private function get(string $path, array $query = []): array
     {
@@ -1040,127 +1503,6 @@ class Bot
     private function delete(string $path, array $query = []): array
     {
         return $this->request('DELETE', $path, [], $query);
-    }
-
-    /** Apply MAX API TLS trust options to a real cURL handle. */
-    private function applyCurlCaOptions($ch): void
-    {
-        if (!self::isCurlHandle($ch)) {
-            return;
-        }
-
-        $caInfo = self::russianTrustedCaBundlePath();
-        if ($caInfo !== null) {
-            curl_setopt($ch, CURLOPT_CAINFO, $caInfo);
-        }
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
-    }
-
-    /** Return true for real cURL handles while allowing tests to use lightweight stubs. */
-    private static function isCurlHandle($ch): bool
-    {
-        return is_resource($ch) || (class_exists(\CurlHandle::class) && $ch instanceof \CurlHandle);
-    }
-
-    /** Prepare a CA bundle that merges system trust roots with Russian Trusted Root CA. */
-    private static function russianTrustedCaBundlePath(): ?string
-    {
-        if (!self::$caInfoPrepared) {
-            self::$caInfoPath = null;
-            $russianCa = self::loadRussianTrustedRootCaPem();
-            if ($russianCa !== null) {
-                self::$caInfoPath = self::writeMergedCaBundle($russianCa);
-            }
-            self::$caInfoPrepared = true;
-        }
-
-        return self::$caInfoPath;
-    }
-
-    /** Download the fresh CA PEM when possible, otherwise use the embedded copy. */
-    private static function loadRussianTrustedRootCaPem(): ?string
-    {
-        $downloaded = self::downloadRussianTrustedRootCaPem();
-        $pem = $downloaded;
-        if ($pem === null) {
-            $embedded = file_get_contents(__DIR__ . '/certs/russian_trusted_root_ca.pem');
-            $pem = is_string($embedded) ? $embedded : null;
-        }
-
-        return $pem;
-    }
-
-    /** Try to fetch the current Russian Trusted Root CA PEM from the official URL. */
-    private static function downloadRussianTrustedRootCaPem(): ?string
-    {
-        $pem = null;
-        $ch = curl_init(self::RUSSIAN_TRUSTED_ROOT_CA_URL);
-        if (self::isCurlHandle($ch)) {
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_TIMEOUT, self::CA_FETCH_TIMEOUT_SEC);
-            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-            $raw = curl_exec($ch);
-            $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
-
-            if (is_string($raw) && $status >= 200 && $status < 300 && strpos($raw, 'BEGIN CERTIFICATE') !== false) {
-                $pem = $raw;
-            }
-        }
-
-        return $pem;
-    }
-
-    /** Write a reusable temporary CA bundle and return its path. */
-    private static function writeMergedCaBundle(string $russianCa): ?string
-    {
-        $systemCaPath = self::systemCaBundlePath();
-        $parts = [];
-        if ($systemCaPath !== null) {
-            $systemCa = file_get_contents($systemCaPath);
-            if (is_string($systemCa) && $systemCa !== '') {
-                $parts[] = rtrim($systemCa);
-            }
-        }
-        $parts[] = rtrim($russianCa);
-
-        $bundle = implode("\n", $parts) . "\n";
-        $path = sys_get_temp_dir() . '/maxoxide_ca_' . substr(hash('sha256', $bundle), 0, 16) . '.pem';
-        if (!is_readable($path)) {
-            $written = file_put_contents($path, $bundle);
-            if ($written === false) {
-                $path = null;
-            }
-        }
-
-        return $path;
-    }
-
-    /** Locate the system CA bundle so cURL keeps normal root trust as well. */
-    private static function systemCaBundlePath(): ?string
-    {
-        $candidates = [
-            ini_get('curl.cainfo') ?: null,
-            ini_get('openssl.cafile') ?: null,
-            '/etc/ssl/certs/ca-certificates.crt',
-            '/etc/pki/tls/certs/ca-bundle.crt',
-            '/etc/ssl/ca-bundle.pem',
-            '/etc/pki/tls/cacert.pem',
-            '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem',
-            '/usr/local/share/certs/ca-root-nss.crt',
-            '/etc/ssl/cert.pem',
-        ];
-
-        $path = null;
-        foreach ($candidates as $candidate) {
-            if (is_string($candidate) && $candidate !== '' && is_readable($candidate)) {
-                $path = $candidate;
-                break;
-            }
-        }
-
-        return $path;
     }
 
     /** Percent-encode one path segment, preserving MAX usernames with leading @. */
@@ -1262,56 +1604,22 @@ class Bot
     /** Core cURL dispatcher. All public methods route through here. */
     private function request(string $method, string $path, array $body = [], array $query = []): array
     {
-        $url = self::BASE_URL . $path;
-        if ($query !== []) {
-            $url .= '?' . http_build_query($query);
-        }
-
-        $headers = [
-            'Authorization: ' . $this->token,
-            'Accept: application/json',
-        ];
-
-        $ch = curl_init($url);
-        $this->applyCurlCaOptions($ch);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, $this->timeoutSec);
-        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
-
-        if (in_array($method, ['POST', 'PUT', 'PATCH'], true)) {
-            $json = json_encode($body, JSON_UNESCAPED_UNICODE);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $json);
-            $headers[] = 'Content-Type: application/json';
-            $headers[] = 'Content-Length: ' . strlen($json);
-        }
-
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-
-        $raw    = curl_exec($ch);
-        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $err    = curl_error($ch);
-        curl_close($ch);
-
-        if ($raw === false) {
-            throw new MaxException("cURL error: {$err}");
-        }
-
-        $data = json_decode((string) $raw, true);
+        $requestBody = in_array($method, ['POST', 'PUT', 'PATCH'], true) ? $body : null;
+        $data = $this->http->request($method, $path, $query, $requestBody);
         if (!is_array($data)) {
-            throw new MaxException("Invalid JSON response: {$raw}", $status);
-        }
-
-        if ($status < 200 || $status >= 300) {
-            $msg = (string) ($data['message'] ?? $data['error'] ?? $raw);
-            throw new MaxException("API error {$status}: {$msg}", $status);
-        }
-
-        // MAX sometimes wraps the real object in a 'message' key.
-        if (isset($data['message']) && is_array($data['message']) && count($data) === 1) {
-            return $data['message'];
+            throw new InvalidResponseException('MAX API returned a non-object JSON response');
         }
 
         return $data;
+    }
+
+    /** Replace runtime components with one validated configuration. */
+    private function initialize(BotConfiguration $configuration): void
+    {
+        $this->configuration = $configuration;
+        $this->token = $configuration->token;
+        $this->timeoutSec = $configuration->requestTimeoutSec;
+        $this->http = new CurlExecutor($configuration);
     }
 
     /** Parse a raw array that could be either a direct Message or a wrapped one. */

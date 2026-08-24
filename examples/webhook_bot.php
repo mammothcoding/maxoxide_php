@@ -17,7 +17,7 @@
  *
  * ENV vars used:
  *   MAX_BOT_TOKEN   — required
- *   WEBHOOK_SECRET  — optional but strongly recommended
+ *   WEBHOOK_SECRET  — required; must match SubscribeBody::$secret
  */
 
 declare(strict_types=1);
@@ -48,5 +48,8 @@ $dp->onMessage(function (Context $ctx) {
     }
 });
 
-$secret = getenv('WEBHOOK_SECRET') ?: null;
+$secret = getenv('WEBHOOK_SECRET');
+if ($secret === false || $secret === '') {
+    throw new RuntimeException('WEBHOOK_SECRET is required');
+}
 WebhookReceiver::handle($dp, $secret);
