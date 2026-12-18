@@ -190,16 +190,22 @@ class Filter
         return new self(static fn(Update $u): bool => $u->type === 'bot_started');
     }
 
-    /** Match bot_added updates. */
+    /** Сопоставить типизированное событие `bot_added`, в том числе без `user`. */
     public static function botAdded(): self
     {
-        return new self(static fn(Update $u): bool => $u->type === 'bot_added');
+        return self::typedEvent('bot_added');
     }
 
     /** Match bot_removed updates. */
     public static function botRemoved(): self
     {
         return new self(static fn(Update $u): bool => $u->type === 'bot_removed');
+    }
+
+    /** Сопоставить изменение прав администратора бота. */
+    public static function botAdminPermissionsChanged(): self
+    {
+        return self::typedEvent('bot_admin_permissions_changed');
     }
 
     /** Match bot_stopped updates. */
@@ -212,6 +218,24 @@ class Filter
     public static function messageRemoved(): self
     {
         return new self(static fn(Update $u): bool => $u->type === 'message_removed');
+    }
+
+    /** Сопоставить создание комментария. */
+    public static function commentCreated(): self
+    {
+        return self::typedEvent('comment_created');
+    }
+
+    /** Сопоставить изменение комментария. */
+    public static function commentEdited(): self
+    {
+        return self::typedEvent('comment_edited');
+    }
+
+    /** Сопоставить удаление комментария. */
+    public static function commentRemoved(): self
+    {
+        return self::typedEvent('comment_removed');
     }
 
     /** Match message_edited updates that arrived without a message payload. */
@@ -426,17 +450,18 @@ class Filter
         return self::messageFromUpdate($update);
     }
 
-    /** Return the message carried by an update, if any. */
+    /** Исключить некорректные события, сохранённые только как исходные данные. */
+    private static function typedEvent(string $type): self
+    {
+        return new self(static fn(Update $u): bool => $u->type === $type && $u->raw() === null);
+    }
+
+    /** Вернуть сообщение события для составных фильтров. */
     private static function messageFromUpdate(Update $update): ?Message
     {
-        $message = null;
-        if (($update->type === 'message_created' || $update->type === 'message_edited') && $update->message !== null) {
-            $message = $update->message;
-        } elseif ($update->type === 'message_callback' && $update->message !== null) {
-            $message = $update->message;
-        }
-
-        return $message;
+        return in_array($update->type, [
+            'message_created', 'message_edited', 'message_callback', 'comment_created', 'comment_edited',
+        ], true) ? $update->message : null;
     }
 
     /** Return true when an update carries an attachment of the given kind. */
@@ -636,6 +661,12 @@ class Dispatcher
         return $this->onUpdate(Filter::botRemoved(), $handler);
     }
 
+    /** Зарегистрировать обработчик изменения прав администратора бота через вебхук. */
+    public function onBotAdminPermissionsChanged(callable $handler): self
+    {
+        return $this->onUpdate(Filter::botAdminPermissionsChanged(), $handler);
+    }
+
     /** Register a handler for when a user stops the bot. */
     public function onBotStopped(callable $handler): self
     {
@@ -646,6 +677,24 @@ class Dispatcher
     public function onMessageRemoved(callable $handler): self
     {
         return $this->onUpdate(Filter::messageRemoved(), $handler);
+    }
+
+    /** Зарегистрировать обработчик создания комментария. */
+    public function onCommentCreated(callable $handler): self
+    {
+        return $this->onUpdate(Filter::commentCreated(), $handler);
+    }
+
+    /** Зарегистрировать обработчик изменения комментария. */
+    public function onCommentEdited(callable $handler): self
+    {
+        return $this->onUpdate(Filter::commentEdited(), $handler);
+    }
+
+    /** Зарегистрировать обработчик удаления комментария. */
+    public function onCommentRemoved(callable $handler): self
+    {
+        return $this->onUpdate(Filter::commentRemoved(), $handler);
     }
 
     /** Register a handler for edited-message updates without a message payload. */

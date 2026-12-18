@@ -30,7 +30,7 @@ $builder = Bot::builder($token)
     ->retryPolicy(new RetryPolicy(3, 1000, 30000))
     ->curlOptions([
         CURLOPT_TCP_KEEPALIVE => 1,
-        CURLOPT_USERAGENT => 'maxoxide-php-example/3.0',
+        CURLOPT_USERAGENT => 'maxoxide-php-example/' . Bot::VERSION,
     ]);
 
 $proxyUrl = getenv('MAX_PROXY_URL');

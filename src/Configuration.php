@@ -224,6 +224,8 @@ class BotConfiguration
     public ?string $additionalCaFile = null;
     public RateLimitConfig $rateLimits;
     public RetryPolicy $retryPolicy;
+    /** @var array<string, string> */
+    public array $telemetryHeaders;
 
     /** Create a configuration with secure defaults. */
     public function __construct(string $token)
@@ -231,6 +233,11 @@ class BotConfiguration
         $this->token = $token;
         $this->rateLimits = new RateLimitConfig();
         $this->retryPolicy = new RetryPolicy();
+        $this->telemetryHeaders = [
+            'X-Max-Client-Name' => 'maxoxide-php',
+            'X-Max-Client-Version' => Bot::VERSION,
+            'X-Max-Client-Runtime' => 'php/' . strtolower(PHP_OS_FAMILY) . '-' . php_uname('m'),
+        ];
     }
 
     /** Validate and normalize all values before a Bot is created. */
@@ -244,6 +251,11 @@ class BotConfiguration
         }
         if ($this->requestTimeoutSec < 1 || $this->connectTimeoutSec < 1 || $this->uploadTimeoutSec < 1) {
             throw new ConfigurationException('Request, connect, and upload timeouts must be greater than zero');
+        }
+        foreach ($this->telemetryHeaders as $name => $value) {
+            if (trim($value) === '' || preg_match('/[^\x20-\x7E]/', $value) === 1) {
+                throw new ConfigurationException("{$name} must be a non-empty printable ASCII header value");
+            }
         }
 
         $this->baseUrl = self::normalizeBaseUrl($this->baseUrl);
@@ -358,6 +370,26 @@ class BotBuilder
     public function additionalCaFile(string $path): self
     {
         $this->configuration->additionalCaFile = $path;
+
+        return $this;
+    }
+
+    /** Переопределить диагностические заголовки `X-Max-Client-*` для запросов Bot API. */
+    public function clientTelemetry(string $name, string $version, string $runtime): self
+    {
+        $this->configuration->telemetryHeaders = [
+            'X-Max-Client-Name' => $name,
+            'X-Max-Client-Version' => $version,
+            'X-Max-Client-Runtime' => $runtime,
+        ];
+
+        return $this;
+    }
+
+    /** Отключить диагностические заголовки `X-Max-Client-*`. */
+    public function disableClientTelemetry(): self
+    {
+        $this->configuration->telemetryHeaders = [];
 
         return $this;
     }

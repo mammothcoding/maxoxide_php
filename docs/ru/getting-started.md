@@ -10,7 +10,7 @@
 Установите пакет:
 
 ```bash
-composer require mammothcoding/maxoxide:^3.0
+composer require mammothcoding/maxoxide:^5.0
 ```
 
 Не храните токен в исходном коде:

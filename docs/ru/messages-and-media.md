@@ -22,6 +22,19 @@ $bot->sendMessageToChatWithOptions(
 );
 ```
 
+При ответе на нажатие кнопки используйте `AnswerCallbackBody::$message`, чтобы заменить сообщение. Устаревшее поле `$notification` по-прежнему отправляется для совместимости. `answerCallbackWithOptions()` принимает `AnswerCallbackOptions::disableLinkPreview(true)` и передаёт флаг в параметрах запроса `POST /answers`.
+
+## Пагинация сообщений
+
+```php
+use Maxoxide\GetMessagesOptions;
+
+$page = $bot->getMessagesWithOptions($chatId, new GetMessagesOptions(50, $before, $after));
+$selected = $bot->getMessagesByIdsWithOptions([$messageId]);
+```
+
+Необязательный `count` принимает значения от 1 до 100. `before` и `after` — неотрицательные метки времени Unix в миллисекундах. Существующие методы по-прежнему принимают `from`/`to`.
+
 ## Форматирование и ссылки на сообщения
 
 ```php
@@ -41,6 +54,8 @@ $bot->sendMessageToChat(
 Экранируйте недоверенные значения перед вставкой в HTML. `withForwardFrom()` создаёт пересылку. Комментарии поддерживают только reply link и отклоняют forward.
 
 MAX ограничивает текст сообщения и комментария 4000 Unicode-символами. Request models проверяют лимит до сетевого вызова. `sendLongTextToChat()` и `sendLongFormattedTextToChat()` делят строку по границам Unicode-символов и возвращают все отправленные `Message` по порядку.
+
+`withNotify(false)` отключает стандартное push-уведомление в диалогах и группах. Для каналов MAX принимает только `true` или отсутствие поля. Поведение зависит от приложения MAX; SDK не определяет тип чата по его ID.
 
 ## Клавиатуры
 
@@ -78,6 +93,14 @@ Factory-методы кнопок поддерживают callback, link, messa
 
 Валидация обнаруживает отсутствующие token/URL, пустой код sticker, неверные координаты и клавиатуры. Неизвестные входящие attachment payloads по возможности сохраняют raw data.
 
+## Полученные медиа
+
+- Для изображения `$attachment->photo` содержит `PhotoAttachmentPayload`.
+- Для видео и аудио `$attachment->media` содержит `MediaAttachmentPayload` с `url`, `token` и неизвестными вложенными полями в `extra`.
+- `thumbnail`, `width`, `height`, `duration` и `videoType` относятся к видео; `transcription` — к аудио. `VideoType::REGULAR` и `VideoType::VIDEO_MESSAGE` обозначают обычное и круглое видео. Неизвестные значения сохраняются как строки.
+
+Поддерживаются оба формата метаданных: актуальный верхнеуровневый и прежний вложенный. Если поле есть в обоих местах, используется верхнеуровневое значение. `Attachment::toArray()` возвращает форму MAX, а `Attachment::$payload` остаётся ассоциативным массивом для существующего кода.
+
 ## Загрузка файла
 
 `uploadFile()` передаёт `CURLFile` в ext-cURL и не читает сначала весь файл в PHP-строку:
@@ -94,6 +117,8 @@ $token = $bot->uploadFile(
 ```
 
 `uploadBytes()` намеренно остаётся memory-backed, потому что строка уже находится в памяти caller.
+
+До получения URL загрузки SDK отклоняет пустые данные и проверяет десятичные лимиты: 50 МБ для изображений, 250 МБ для видео, 256 МБ для аудио и 4 ГБ для файлов. Имя файла должно содержать не более 255 Unicode-символов в UTF-8. Заголовки multipart-части не могут превышать 512 байт, поэтому доступная длина имени в байтах зависит от MIME-типа. Для файла на диске этот лимит проверяется после того, как MAX определит, требуется ли multipart или возобновляемая загрузка.
 
 ## Возобновляемая загрузка
 
@@ -134,4 +159,4 @@ $token = $bot->uploadFileWithOptions(
 
 ## Комментарии
 
-Пять типизированных методов: `getComments()`, `getComment()`, `createComment()`, `editComment()` и `deleteComment()`. Сейчас MAX помечает их как временно недоступные. Считайте это экспериментальным контрактом, обрабатывайте API errors и не стройте на нём критичный production flow.
+Пять типизированных методов: `getComments()`, `getComment()`, `createComment()`, `editComment()` и `deleteComment()`. Боту нужны доступ к каналу и необходимые права администратора. Для событий комментариев используйте `onCommentCreated()`, `onCommentEdited()` и `onCommentRemoved()`.

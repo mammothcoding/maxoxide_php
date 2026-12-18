@@ -1,14 +1,14 @@
 <?php
 
 /**
- * Interactive live API test harness for a real Max bot.
+ * Интерактивная проверка API на выделенном тестовом боте MAX.
  *
- * Run:
+ * Запуск:
  *   php examples/live_api_test.php
  *
- * At startup it reads MAX_BOT_TOKEN / MAX_WEBHOOK_SECRET when available,
- * then prompts for language and any missing or optional settings.
- * Then it walks through all API methods, recording PASS / FAIL / SKIP for each.
+ * Настройки MAX_BOT_TOKEN и MAX_WEBHOOK_SECRET берутся из окружения.
+ * Проверки отмечаются как PASS, FAIL или SKIP. Этап комментариев запускается
+ * для указанного поста канала, запись выполняется только после подтверждения.
  */
 
 declare(strict_types=1);
@@ -17,9 +17,9 @@ declare(strict_types=1);
 $autoload  = __DIR__ . '/../vendor/autoload.php';
 $bootstrap = __DIR__ . '/../bootstrap.php';
 if (file_exists($autoload)) {
-    require $autoload;
+    require_once $autoload;
 } elseif (file_exists($bootstrap)) {
-    require $bootstrap;
+    require_once $bootstrap;
 } else {
     fwrite(STDERR, "Cannot find vendor/autoload.php or bootstrap.php.\n");
     fwrite(STDERR, "Run `composer install` or use bootstrap.php from the source root.\n");
@@ -27,25 +27,35 @@ if (file_exists($autoload)) {
 }
 
 use Maxoxide\AnswerCallbackBody;
+use Maxoxide\AnswerCallbackOptions;
 use Maxoxide\ApiException;
+use Maxoxide\AttachmentKind;
 use Maxoxide\Bot;
 use Maxoxide\BotCommand;
 use Maxoxide\Button;
 use Maxoxide\ChatAdmin;
 use Maxoxide\ChatAdminPermission;
 use Maxoxide\EditChatBody;
+use Maxoxide\GetCommentsOptions;
+use Maxoxide\GetMessagesOptions;
+use Maxoxide\InvalidResponseException;
 use Maxoxide\KeyboardPayload;
 use Maxoxide\MaxException;
+use Maxoxide\Message;
 use Maxoxide\MessageFormat;
+use Maxoxide\MessageList;
 use Maxoxide\NewAttachment;
+use Maxoxide\NewCommentBody;
 use Maxoxide\NewMessageBody;
 use Maxoxide\PinMessageBody;
-use Maxoxide\RemoveMemberOptions;
 use Maxoxide\SendMessageOptions;
 use Maxoxide\SenderAction;
+use Maxoxide\SimpleResult;
 use Maxoxide\SubscribeBody;
+use Maxoxide\Subscription;
 use Maxoxide\Update;
 use Maxoxide\UploadType;
+use Maxoxide\VideoType;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Timing constants (seconds)
@@ -410,6 +420,10 @@ class Harness
     private string $lang;
     private string $transport;
     private ?LocalWebhookReceiver $webhookReceiver;
+    /** @var array<int, bool> Наличие `user` в первом корректном событии по ID чата. */
+    private array $observedBotAdded = [];
+    /** @var array<int, true> Чаты с нераспознанным `bot_added`. */
+    private array $unknownBotAdded = [];
 
     public function __construct(
         Bot $bot,
@@ -562,11 +576,16 @@ class Harness
             if ($resp->marker !== null) {
                 $this->marker = $resp->marker;
             }
+            $matched = null;
             foreach ($resp->updates as $rawUpdate) {
                 $update = Update::fromArray($rawUpdate);
-                if ($predicate($update)) {
-                    return $update;
+                $this->observeBotAdded($update);
+                if ($matched === null && $predicate($update)) {
+                    $matched = $update;
                 }
+            }
+            if ($matched !== null) {
+                return $matched;
             }
         }
         return null;
@@ -586,6 +605,7 @@ class Harness
             $rawUpdate = $this->webhookReceiver->acceptRawUpdate($remaining);
             if ($rawUpdate !== null) {
                 $update = Update::fromArray($rawUpdate);
+                $this->observeBotAdded($update);
                 if ($predicate($update)) {
                     return $update;
                 }
@@ -595,6 +615,48 @@ class Harness
         }
 
         return null;
+    }
+
+    /** Запомнить распознанное или некорректное событие добавления бота. */
+    private function observeBotAdded(Update $update): void
+    {
+        if ($update->updateType() === 'bot_added') {
+            $raw = $update->raw();
+            $chatId = $update->chatId();
+            if ($raw === null && $chatId !== null) {
+                $this->observedBotAdded[$chatId] = $this->observedBotAdded[$chatId] ?? ($update->user !== null);
+            } elseif (is_int($raw['chat_id'] ?? null)) {
+                $this->unknownBotAdded[$raw['chat_id']] = true;
+            }
+        }
+    }
+
+    /** Проверить, как SDK разобрал `bot_added` для выбранного чата. */
+    public function reportBotAdded(Report $report, int $chatId): void
+    {
+        $name = 'update.bot_added';
+        printCase($name);
+        if (isset($this->observedBotAdded[$chatId])) {
+            $detail = $this->observedBotAdded[$chatId]
+                ? tr($this->lang, 'typed event received; user is present', 'событие распознано; поле user присутствует')
+                : tr($this->lang, 'typed event received; user is absent', 'событие распознано; поле user отсутствует');
+            $report->pass($name, $detail);
+            echo "   PASS: {$detail}\n";
+        } elseif (isset($this->unknownBotAdded[$chatId])) {
+            $detail = tr($this->lang,
+                'bot_added for the selected chat was parsed as an unknown update',
+                'событие bot_added выбранного чата сохранено как неизвестное'
+            );
+            $report->fail($name, $detail);
+            echo "   FAIL: {$detail}\n";
+        } else {
+            $detail = tr($this->lang,
+                'no bot_added event was observed for the selected chat',
+                'событие bot_added для выбранного чата не получено'
+            );
+            $report->skip($name, $detail);
+            echo "   SKIP: {$detail}\n";
+        }
     }
 
     private function promptWaitDecision(): string
@@ -648,6 +710,10 @@ function printUpdateDetails(string $lang, Update $update): void
     if ($update->updateType() !== null) {
         echo '   update_type: ' . $update->updateType() . "\n";
     }
+    if ($update->raw() !== null) {
+        echo "   raw_update: <omitted>\n";
+        return;
+    }
 
     switch ($update->type) {
         case 'message_callback':
@@ -662,6 +728,8 @@ function printUpdateDetails(string $lang, Update $update): void
 
         case 'message_created':
         case 'message_edited':
+        case 'comment_created':
+        case 'comment_edited':
             if ($update->message !== null) {
                 echo '   chat_id: ' . $update->message->chatId() . "\n";
                 echo '   message_id: ' . $update->message->messageId() . "\n";
@@ -673,10 +741,10 @@ function printUpdateDetails(string $lang, Update $update): void
                     echo '   ' . tr($lang, 'text', 'текст') . ': ' . $update->message->text() . "\n";
                 }
                 if ($update->message->url !== null) {
-                    echo '   url: ' . $update->message->url . "\n";
+                    echo "   url: <redacted>\n";
                 }
                 if ($update->message->constructor !== null) {
-                    echo '   constructor: ' . json_encode($update->message->constructor, JSON_UNESCAPED_UNICODE) . "\n";
+                    echo "   constructor: present\n";
                 }
                 if ($update->message->body->markup !== []) {
                     $kinds = array_map(static fn($m) => $m->kind(), $update->message->body->markup);
@@ -685,37 +753,42 @@ function printUpdateDetails(string $lang, Update $update): void
                 foreach ($update->message->body->attachments as $att) {
                     echo '   ' . tr($lang, 'attachment', 'вложение') . ': ' . $att->type . "\n";
                     if ($att->type === 'contact') {
-                        echo '   ' . tr($lang, 'contact_name', 'имя_контакта') . ': ' . ($att->contactName ?? 'null') . "\n";
-                        echo '   contact_id: ' . ($att->contactId ?? 'null') . "\n";
-                        echo '   ' . tr($lang, 'phone', 'телефон') . ': ' . ($att->vcfPhone ?? 'null') . "\n";
-                        echo '   hash: ' . ($att->hash ?? 'null') . "\n";
-                        if ($att->maxInfo !== null) {
-                            echo '   max_info.user_id: ' . $att->maxInfo->userId . "\n";
-                        }
-                        $phones = $att->phonesFromVcf();
-                        if ($phones !== []) {
-                            echo '   vcf_phones: ' . implode(',', $phones) . "\n";
-                        }
+                        echo '   contact_name_present: ' . ($att->contactName !== null ? 'true' : 'false') . "\n";
+                        echo '   phone_present: ' . ($att->vcfPhone !== null ? 'true' : 'false') . "\n";
+                        echo '   vcf_phone_count: ' . count($att->phonesFromVcf()) . "\n";
+                        echo '   contact_hash_present: ' . ($att->hash !== null ? 'true' : 'false') . "\n";
                     } elseif ($att->type === 'location') {
-                        echo '   ' . tr($lang, 'latitude', 'широта') . ': ' . $att->latitude
-                            . ', ' . tr($lang, 'longitude', 'долгота') . ': ' . $att->longitude . "\n";
-                    } elseif ($att->type === 'share') {
-                        echo '   share_url: ' . ($att->url ?? 'null') . "\n";
-                        echo '   share_title: ' . ($att->title ?? 'null') . "\n";
-                    } elseif ($att->type === 'data') {
-                        echo '   data: ' . ($att->data ?? 'null') . "\n";
+                        echo "   coordinates: <redacted>\n";
                     } elseif (in_array($att->type, ['image', 'video', 'audio', 'file'], true)) {
                         if ($att->url !== null) {
-                            echo "   attachment_url: {$att->url}\n";
+                            echo "   attachment_url: <redacted>\n";
                         }
                         if ($att->token !== null) {
-                            echo "   attachment_token: {$att->token}\n";
+                            echo "   attachment_token: <redacted>\n";
                         }
-                        if ($att->filename !== null) {
-                            echo "   filename: {$att->filename}\n";
+                        $details = [];
+                        if ($att->type === 'image') {
+                            $details = ['photo_id' => $att->photoId];
+                        } elseif ($att->type === 'video') {
+                            $details = [
+                                'thumbnail_present' => $att->thumbnail !== null ? 'true' : 'false',
+                                'width' => $att->width,
+                                'height' => $att->height,
+                                'duration' => $att->duration,
+                                'video_type' => $att->videoType,
+                            ];
+                        } elseif ($att->type === 'audio') {
+                            $details = ['transcription_present' => $att->transcription !== null ? 'true' : 'false'];
+                        } else {
+                            $details = ['filename' => $att->filename, 'size' => $att->fileSize];
+                        }
+                        foreach ($details as $key => $value) {
+                            if ($value !== null) {
+                                echo "   {$key}: {$value}\n";
+                            }
                         }
                     } elseif ($att->raw !== []) {
-                        echo '   attachment_raw: ' . json_encode($att->raw, JSON_UNESCAPED_UNICODE) . "\n";
+                        echo "   attachment_raw: <omitted>\n";
                     }
                 }
             }
@@ -723,6 +796,15 @@ function printUpdateDetails(string $lang, Update $update): void
 
         case 'message_edited_missing':
             echo '   ' . tr($lang, 'message_edited without message payload', 'message_edited без message payload') . "\n";
+            break;
+
+        case 'bot_added':
+            echo '   chat_id: ' . ($update->chatId() ?? 'null') . "\n";
+            echo '   is_channel: ' . json_encode($update->isChannel) . "\n";
+            echo '   user_present: ' . ($update->user !== null ? 'true' : 'false') . "\n";
+            if ($update->user !== null) {
+                echo '   user_id: ' . $update->user->userId . "\n";
+            }
             break;
 
         case 'message_chat_created':
@@ -747,12 +829,6 @@ function printUpdateDetails(string $lang, Update $update): void
                 echo '   muted_until: ' . $update->mutedUntil . "\n";
             }
             break;
-
-        default:
-            if ($update->raw() !== null) {
-                echo '   raw_update: ' . json_encode($update->raw(), JSON_UNESCAPED_UNICODE) . "\n";
-            }
-            break;
     }
 }
 
@@ -771,6 +847,36 @@ function messageHasAttachment(Update $update, callable $predicate): bool
         }
     }
     return false;
+}
+
+/** Найти кнопку `clipboard` с заданным текстом для копирования. */
+function messageHasClipboardButton(Message $message, string $expectedPayload): bool
+{
+    foreach ($message->body->attachments as $attachment) {
+        if ($attachment->kind() === AttachmentKind::INLINE_KEYBOARD) {
+            foreach ($attachment->buttons as $row) {
+                foreach ($row as $button) {
+                    if ($button->type === 'clipboard' && $button->payload === $expectedPayload) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+/** Проверить, что API действительно вернул запрошенное тестовое сообщение. */
+function assertMessageInPage(MessageList $page, string $messageId, string $failure): void
+{
+    foreach ($page->messages as $message) {
+        if ($message->messageId() === $messageId) {
+            return;
+        }
+    }
+
+    throw new InvalidResponseException($failure);
 }
 
 function looksLikeClientMapCard(Update $update): bool
@@ -802,11 +908,24 @@ function looksLikeClientMapCard(Update $update): bool
         || strpos($haystack, 'yandex.ru/maps') !== false;
 }
 
-function extractVideoToken($message): ?string
+/** Извлечь токен первого видео, для которого MAX его вернул. */
+function extractVideoToken(Message $message): ?string
 {
     foreach ($message->body->attachments as $attachment) {
         if ($attachment->type === 'video' && $attachment->token !== null) {
             return $attachment->token;
+        }
+    }
+
+    return null;
+}
+
+/** Извлечь `video_type`, если он есть в одном из возвращённых видеовложений. */
+function extractVideoType(Message $message): ?string
+{
+    foreach ($message->body->attachments as $attachment) {
+        if ($attachment->kind() === AttachmentKind::VIDEO && $attachment->videoType !== null) {
+            return $attachment->videoType;
         }
     }
 
@@ -1040,6 +1159,90 @@ function printSubscriptions(array $subscriptions, string $lang): void
     }
 }
 
+/** Найти существующую подписку по точному URL. */
+function findWebhookSubscription(array $subscriptions, string $url): ?Subscription
+{
+    foreach ($subscriptions as $subscription) {
+        if ($subscription->url === $url) {
+            return $subscription;
+        }
+    }
+
+    return null;
+}
+
+/** Сравнить URL, версию и набор типов событий независимо от порядка этого списка. */
+function webhookSubscriptionMatches(Subscription $active, Subscription $expected): bool
+{
+    $activeTypes = $active->updateTypes;
+    $expectedTypes = $expected->updateTypes;
+    if ($activeTypes !== null && $expectedTypes !== null) {
+        sort($activeTypes, SORT_STRING);
+        sort($expectedTypes, SORT_STRING);
+    }
+
+    return $active->url === $expected->url && $active->version === $expected->version && $activeTypes === $expectedTypes;
+}
+
+/** Восстановить подписку по сохранённым полям и предоставленному секрету. */
+function restoreWebhookSubscription(Bot $bot, Subscription $subscription, ?string $secret): SimpleResult
+{
+    $body = new SubscribeBody($subscription->url);
+    $body->updateTypes = $subscription->updateTypes;
+    $body->version = $subscription->version;
+    $body->secret = $secret;
+
+    return $bot->subscribe($body);
+}
+
+/** Повторно запросить подписки и сверить сохранённые настройки после восстановления. */
+function verifyWebhookRestoration(
+    Harness $harness,
+    Report $report,
+    string $lang,
+    array $expected,
+    string $readCase,
+    string $verifyCase
+): void {
+    $restored = $harness->apiCase($report, $readCase, fn(Bot $b) => $b->getSubscriptions());
+    if ($restored === null) {
+        $report->skip($verifyCase, tr($lang,
+            'the restored webhook configuration could not be inspected',
+            'не удалось прочитать восстановленные настройки вебхуков'
+        ));
+        return;
+    }
+
+    foreach ($expected as $subscription) {
+        $active = findWebhookSubscription($restored->subscriptions, $subscription->url);
+        if ($active === null || !webhookSubscriptionMatches($active, $subscription)) {
+            $report->fail($verifyCase, tr($lang,
+                'a webhook is missing or differs in URL, API version, or update_types',
+                'вебхук отсутствует или отличаются URL, версия API либо update_types'
+            ));
+            return;
+        }
+    }
+
+    $report->pass($verifyCase, tr($lang,
+        'webhook URLs, API versions, and update_types match the saved configuration',
+        'URL, версии API и update_types вебхуков совпадают с сохранёнными настройками'
+    ));
+}
+
+/** Настройки, нужные для очистки временной регистрации вебхук-транспорта. */
+class WebhookRegistration
+{
+    public string $url;
+    public ?Subscription $previous;
+
+    public function __construct(string $url, ?Subscription $previous)
+    {
+        $this->url = $url;
+        $this->previous = $previous;
+    }
+}
+
 function prepareLongPollingPhase(Harness $harness, Report $report, array $cfg): ?array
 {
     $lang = $cfg['lang'];
@@ -1125,22 +1328,24 @@ function restoreDisabledWebhooks(Harness $harness, Report $report, array $cfg, a
 
     printSection(tr($cfg['lang'], 'Webhook Restore', 'Восстановление webhook'));
     foreach ($disabledSubscriptions as $subscription) {
-        $harness->apiCase($report, 'bot.subscribe(restore_pre_poll)', function (Bot $b) use ($subscription, $cfg) {
-            $body = new SubscribeBody($subscription->url);
-            $body->updateTypes = $subscription->updateTypes;
-            $body->version = $subscription->version;
-            $body->secret = $cfg['webhook_secret'];
-
-            return $b->subscribe($body);
-        });
+        $harness->apiCase($report, 'bot.subscribe(restore_pre_poll)',
+            fn(Bot $b) => restoreWebhookSubscription($b, $subscription, $cfg['webhook_secret']));
     }
+    verifyWebhookRestoration($harness, $report, $cfg['lang'], $disabledSubscriptions,
+        'bot.get_subscriptions(post_poll_restore)', 'manual.webhook_restore_configuration');
 }
 
-function prepareWebhookPhase(Harness $harness, Report $report, array $cfg): bool
-{
+/** Подготовить приём обновлений; при регистрации сохранить старую подписку для отката. */
+function prepareWebhookPhase(
+    Harness $harness,
+    Report $report,
+    array $cfg,
+    ?WebhookRegistration &$registration
+): bool {
     $lang = $cfg['lang'];
     if ($cfg['webhook_register']) {
-        if ($cfg['webhook_url'] === null) {
+        $url = $cfg['webhook_url'];
+        if ($url === null) {
             $report->fail('bot.subscribe(webhook_transport)', tr($lang,
                 'webhook registration was requested, but webhook URL is empty',
                 'запрошена регистрация webhook, но webhook URL пустой'
@@ -1148,8 +1353,28 @@ function prepareWebhookPhase(Harness $harness, Report $report, array $cfg): bool
             return false;
         }
 
-        $subscribed = $harness->apiCase($report, 'bot.subscribe(webhook_transport)', function (Bot $b) use ($cfg) {
-            $body = new SubscribeBody($cfg['webhook_url']);
+        $subscriptions = $harness->apiCase($report, 'bot.get_subscriptions(pre_webhook_register)', fn(Bot $b) => $b->getSubscriptions());
+        if ($subscriptions === null) {
+            $report->skip('bot.subscribe(webhook_transport)', tr($lang,
+                'existing subscriptions could not be saved for cleanup',
+                'не удалось сохранить существующие подписки для восстановления'
+            ));
+            return false;
+        }
+        $previous = findWebhookSubscription($subscriptions->subscriptions, $url);
+        if ($previous !== null && $cfg['webhook_secret'] === null && !confirm($lang, tr($lang,
+            'This URL already has a subscription. Continue only if it has no secret?',
+            'Для этого URL уже есть подписка. Продолжить, только если у неё нет секрета?'
+        ), false)) {
+            $report->skip('bot.subscribe(webhook_transport)', tr($lang,
+                'the current webhook could not be restored safely without its secret',
+                'без секрета нельзя надёжно восстановить текущий вебхук'
+            ));
+            return false;
+        }
+
+        $subscribed = $harness->apiCase($report, 'bot.subscribe(webhook_transport)', function (Bot $b) use ($cfg, $url) {
+            $body = new SubscribeBody($url);
             $body->secret = $cfg['webhook_secret'];
 
             return $b->subscribe($body);
@@ -1157,6 +1382,7 @@ function prepareWebhookPhase(Harness $harness, Report $report, array $cfg): bool
         if ($subscribed === null) {
             return false;
         }
+        $registration = new WebhookRegistration($url, $previous);
     } else {
         $report->skip('bot.subscribe(webhook_transport)', tr($lang,
             'tester chose to use an already configured webhook subscription',
@@ -1170,6 +1396,38 @@ function prepareWebhookPhase(Harness $harness, Report $report, array $cfg): bool
     ));
 
     return true;
+}
+
+/** Удалить временную подписку транспорта и восстановить прежнюю, если она была. */
+function cleanupWebhookRegistration(
+    Harness $harness,
+    Report $report,
+    array $cfg,
+    ?WebhookRegistration $registration
+): void {
+    if ($registration === null) {
+        return;
+    }
+
+    $lang = $cfg['lang'];
+    printSection(tr($lang, 'Webhook Transport Cleanup', 'Очистка после проверки вебхука'));
+    $removed = $harness->apiCase($report, 'bot.unsubscribe(webhook_transport_cleanup)',
+        fn(Bot $b) => $b->unsubscribe($registration->url));
+
+    if ($registration->previous !== null) {
+        if ($removed === null) {
+            $report->skip('bot.subscribe(webhook_transport_restore)', tr($lang,
+                'the temporary subscription could not be removed',
+                'не удалось удалить временную подписку'
+            ));
+        } else {
+            $previous = $registration->previous;
+            $harness->apiCase($report, 'bot.subscribe(webhook_transport_restore)',
+                fn(Bot $b) => restoreWebhookSubscription($b, $previous, $cfg['webhook_secret']));
+            verifyWebhookRestoration($harness, $report, $lang, [$previous],
+                'bot.get_subscriptions(webhook_transport_restore)', 'manual.webhook_transport_restore_configuration');
+        }
+    }
 }
 
 function runGetChatByLinkProbe(Harness $harness, Report $report, string $lang, string $channelLink): void
@@ -1235,6 +1493,10 @@ function promptConfig(string $lang): array
         'Public channel link for bot.get_chat_by_link (optional, e.g. https://max.ru/channel, channel, or @channel)',
         'Публичная ссылка канала для bot.get_chat_by_link (необязательно, например https://max.ru/channel, channel или @channel)'
     ));
+    $commentPostId = promptOptional(tr($lang,
+        'Channel post ID for the optional comments phase',
+        'ID поста канала для необязательной проверки комментариев'
+    ));
     $webhookUrlLabel = $transport === TRANSPORT_WEBHOOK
         ? tr($lang,
             'Public webhook URL for MAX (optional if already subscribed)',
@@ -1283,6 +1545,7 @@ function promptConfig(string $lang): array
         'token'          => $token,
         'bot_link'       => $botLink,
         'channel_link'   => $channelLink,
+        'comment_post_id' => $commentPostId,
         'webhook_url'    => $webhookUrl,
         'webhook_secret' => $webhookSecret,
         'webhook_listen_addr' => $webhookListenAddr,
@@ -1303,6 +1566,8 @@ function promptConfig(string $lang): array
 function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
 {
     $lang = $cfg['lang'];
+    $clipboardChecks = ['bot.get_message(clipboard_button)', 'api.clipboard_button_round_trip', 'manual.observe_clipboard_button'];
+    $callbackCheck = 'bot.answer_callback_with_options';
 
     printSection(tr($lang, 'Private Chat', 'Личный чат'));
     echo tr($lang, '1. Open the bot in Max.', '1. Откройте бота в Max.') . "\n";
@@ -1335,11 +1600,11 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
             'bot.send_message_to_chat(open_app_button)',
             'manual.observe_open_app_button',
             'bot.send_message_to_chat(clipboard_button)',
-            'manual.observe_clipboard_button',
+            ...$clipboardChecks,
             'bot.send_message_to_chat(chat_button)', 'manual.message_chat_created',
-            'bot.answer_callback',          'bot.edit_message',
-            'bot.get_message',              'bot.get_messages',
-            'bot.get_messages_by_ids',      'bot.delete_message',
+            $callbackCheck,                         'bot.edit_message',
+            'bot.get_message',                      'bot.get_messages_with_options',
+            'bot.get_messages_by_ids_with_options', 'bot.delete_message',
         ], tr($lang, 'private chat activation was not completed', 'активация личного чата не была завершена'));
         return ['chat_id' => null, 'user_id' => null];
     }
@@ -1437,8 +1702,10 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
         fn(Bot $b) => $b->sendMessageToChat($privateChatId, $keyboardBody));
 
     if ($keyboardMessage !== null) {
-        confirmCase($lang, $report, 'manual.observe_link_button',
-            tr($lang, 'Is the link button visible in the sent keyboard?', 'Видна ли в отправленной клавиатуре кнопка-ссылка?'));
+        confirmCase($lang, $report, 'manual.observe_link_button', tr($lang,
+            'Is the `Open docs` button visible in the last row, and does it open https://dev.max.ru/docs-api?',
+            'Видна ли кнопка «Открыть документацию» в последней строке и открывает ли она https://dev.max.ru/docs-api?'
+        ));
 
         $webApp = promptOptional(tr($lang,
             'Optional platform probe: enter open_app web_app value, or leave blank to skip',
@@ -1473,23 +1740,57 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
             $report->skip('manual.observe_open_app_button', $reason);
         }
 
+        $clipboardPayload = 'maxoxide-live-clipboard-payload';
         $clipboardBody = NewMessageBody::text(tr($lang,
             'MAX platform probe: clipboard button.',
-            'Проверка платформы MAX: clipboard-кнопка.'
+            'Проверка платформы MAX: кнопка `clipboard`.'
         ))->withKeyboard(new KeyboardPayload([
-            [Button::clipboard(tr($lang, 'Copy text', 'Скопировать текст'), 'maxoxide-live-clipboard-payload')],
+            [Button::clipboard(tr($lang, 'Copy text', 'Скопировать текст'), $clipboardPayload)],
         ]));
         $clipboardMessage = $harness->apiCase($report, 'bot.send_message_to_chat(clipboard_button)',
             fn(Bot $b) => $b->sendMessageToChat($privateChatId, $clipboardBody));
         if ($clipboardMessage !== null) {
-            confirmCase($lang, $report, 'manual.observe_clipboard_button', tr($lang,
-                'Is the clipboard button visible, and does tapping it copy the expected text?',
-                'Видна ли clipboard-кнопка, и копирует ли нажатие ожидаемый текст?'
-            ));
+            $persisted = $harness->apiCase($report, 'bot.get_message(clipboard_button)',
+                fn(Bot $b) => $b->getMessage($clipboardMessage->messageId()));
+            printCase('api.clipboard_button_round_trip');
+            if ($persisted === null) {
+                $report->skip('api.clipboard_button_round_trip', tr($lang,
+                    'the clipboard message could not be read back',
+                    'сообщение с кнопкой не удалось прочитать повторно'
+                ));
+            } elseif (messageHasClipboardButton($persisted, $clipboardPayload)) {
+                $report->pass('api.clipboard_button_round_trip', tr($lang,
+                    'GET /messages/{messageId} retained the button and its payload',
+                    'GET /messages/{messageId} вернул кнопку и текст для копирования'
+                ));
+                echo "   PASS\n";
+            } else {
+                $detail = tr($lang,
+                    'MAX accepted the message but did not return the clipboard button with the expected payload',
+                    'MAX принял сообщение, но при чтении не вернул кнопку с ожидаемым текстом'
+                );
+                $report->fail('api.clipboard_button_round_trip', $detail);
+                echo "   FAIL: {$detail}\n";
+            }
+
+            printCase('manual.observe_clipboard_button');
+            if (confirm($lang, tr($lang,
+                "Is the `clipboard` button visible and does it copy `{$clipboardPayload}`?",
+                "Видна ли кнопка `clipboard` и копирует ли она `{$clipboardPayload}`?"
+            ), false)) {
+                $report->pass('manual.observe_clipboard_button', tr($lang, 'tester confirmed', 'тестер подтвердил'));
+            } else {
+                $detail = tr($lang,
+                    'the button did not render or did not copy the expected text',
+                    'кнопка не отображается или не копирует ожидаемый текст'
+                );
+                $report->fail('manual.observe_clipboard_button', $detail);
+                echo "   FAIL: {$detail}\n";
+            }
         } else {
-            $report->skip('manual.observe_clipboard_button', tr($lang,
+            $report->skipMany($clipboardChecks, tr($lang,
                 'clipboard button message was not sent',
-                'сообщение с clipboard-кнопкой не было отправлено'
+                'сообщение с кнопкой `clipboard` не было отправлено'
             ));
         }
 
@@ -1564,18 +1865,21 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
                 fn(Update $u) => $u->type === 'message_callback'
                     && $u->callback !== null
                     && $u->callback->payload === 'live:callback'
+                    && ($u->message === null || $u->message->messageId() === $keyboardMessage->messageId())
             );
             if ($callbackUpdate !== null && $callbackUpdate->callback !== null) {
-                $cbId = $callbackUpdate->callback->callbackId;
-                $harness->apiCase($report, 'bot.answer_callback', function (Bot $b) use ($cbId, $lang) {
-                    $ans = new AnswerCallbackBody($cbId);
-                    $ans->notification = tr($lang, 'Callback acknowledged.', 'Callback подтверждён.');
-                    return $b->answerCallback($ans);
-                });
+                $answer = new AnswerCallbackBody($callbackUpdate->callback->callbackId);
+                $answerMessage = clone $keyboardBody;
+                $answerMessage->text = tr($lang, 'Callback acknowledged.', 'Нажатие подтверждено.');
+                $answer->message = $answerMessage;
+                $harness->apiCase($report, $callbackCheck,
+                    fn(Bot $b) => $b->answerCallbackWithOptions($answer, AnswerCallbackOptions::disableLinkPreview(true)));
+            } else {
+                $report->skip($callbackCheck, tr($lang, 'no callback was received', 'событие нажатия кнопки не получено'));
             }
         } else {
             $report->skip('manual.callback_click', tr($lang, 'tester skipped callback interaction', 'тестер пропустил взаимодействие с callback-кнопкой'));
-            $report->skip('bot.answer_callback', tr($lang, 'callback interaction was skipped', 'взаимодействие с callback-кнопкой было пропущено'));
+            $report->skip($callbackCheck, tr($lang, 'callback interaction was skipped', 'проверка нажатия кнопки пропущена'));
         }
 
         // Message button test
@@ -1611,7 +1915,7 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
             if ($contactUpdate !== null) {
                 $phone = extractContactPhone($contactUpdate);
                 if ($phone !== null) {
-                    $report->pass('manual.contact_phone_present', tr($lang, "phone={$phone}", "телефон={$phone}"));
+                    $report->pass('manual.contact_phone_present', tr($lang, 'phone is present', 'телефон присутствует'));
                 } else {
                     $report->fail('manual.contact_phone_present', tr($lang, 'contact attachment was received, but no phone was found in vcf_phone or vcf_info', 'contact-вложение пришло, но телефон не найден ни в vcf_phone, ни в vcf_info'));
                 }
@@ -1679,6 +1983,10 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
             $report->skip('manual.location_share', tr($lang, 'tester skipped location share', 'тестер пропустил отправку геопозиции'));
             $report->skip('manual.location_structured_payload', tr($lang, 'tester skipped location share', 'тестер пропустил отправку геопозиции'));
         }
+    } else {
+        $report->skipMany(['bot.send_message_to_chat(clipboard_button)', ...$clipboardChecks, $callbackCheck], tr($lang,
+            'the test keyboard could not be sent', 'не удалось отправить тестовую клавиатуру'
+        ));
     }
 
     // ── Manual client attachment ───────────────────────────────────────────────
@@ -1755,11 +2063,28 @@ function runPrivatePhase(Harness $harness, Report $report, array $cfg): array
         $harness->apiCase($report, 'bot.edit_message',
             fn(Bot $b) => $b->editMessage($mid, NewMessageBody::text('maxoxide live test: edited text message')));
         $harness->apiCase($report, 'bot.get_message', fn(Bot $b) => $b->getMessage($mid));
-        $harness->apiCase($report, 'bot.get_messages', fn(Bot $b) => $b->getMessages($privateChatId, 20));
-        $harness->apiCase($report, 'bot.get_messages_by_ids', fn(Bot $b) => $b->getMessagesByIds([$mid], 1));
+        $timestamp = $plainMessage->timestamp;
+        $harness->apiCase($report, 'bot.get_messages_with_options', function (Bot $b) use ($privateChatId, $mid, $timestamp, $lang): MessageList {
+            $options = new GetMessagesOptions(20, $timestamp < PHP_INT_MAX ? $timestamp + 1 : $timestamp,
+                $timestamp > 0 ? $timestamp - 1 : 0);
+            $page = $b->getMessagesWithOptions($privateChatId, $options);
+            assertMessageInPage($page, $mid, tr($lang,
+                'paginated response did not contain the test message', 'на странице не найдено тестовое сообщение'
+            ));
+
+            return $page;
+        });
+        $harness->apiCase($report, 'bot.get_messages_by_ids_with_options', function (Bot $b) use ($mid, $lang): MessageList {
+            $page = $b->getMessagesByIdsWithOptions([$mid], new GetMessagesOptions(1));
+            assertMessageInPage($page, $mid, tr($lang,
+                'response by ID did not contain the test message', 'ответ по ID не содержит тестовое сообщение'
+            ));
+
+            return $page;
+        });
         $harness->apiCase($report, 'bot.delete_message', fn(Bot $b) => $b->deleteMessage($mid));
     } else {
-        $report->skipMany(['bot.edit_message', 'bot.get_message', 'bot.get_messages', 'bot.get_messages_by_ids', 'bot.delete_message'],
+        $report->skipMany(['bot.edit_message', 'bot.get_message', 'bot.get_messages_with_options', 'bot.get_messages_by_ids_with_options', 'bot.delete_message'],
             tr($lang, 'plain text message was not sent successfully', 'простое текстовое сообщение не было успешно отправлено'));
     }
 
@@ -1874,6 +2199,25 @@ function runUploadPhase(Harness $harness, Report $report, array $cfg, ?int $priv
                     'Video sent via send_video_to_chat.'
                 ));
             if ($videoMessage !== null) {
+                $videoTypeCase = 'wire.video_type(uploaded_video)';
+                $videoType = extractVideoType($videoMessage);
+                printCase($videoTypeCase);
+                if ($videoType === VideoType::REGULAR) {
+                    $report->pass($videoTypeCase, $videoType);
+                    echo "   PASS: {$videoType}\n";
+                } elseif ($videoType === null) {
+                    $detail = tr($lang, 'MAX did not return video_type for the upload', 'MAX не вернул video_type для загруженного видео');
+                    $report->skip($videoTypeCase, $detail);
+                    echo "   SKIP: {$detail}\n";
+                } else {
+                    $detail = tr($lang,
+                        "expected `video` for a regular upload, got `{$videoType}`",
+                        "для обычного видео ожидался тип `video`, получен `{$videoType}`"
+                    );
+                    $report->fail($videoTypeCase, $detail);
+                    echo "   FAIL: {$detail}\n";
+                }
+
                 $videoToken = extractVideoToken($videoMessage);
                 if ($videoToken !== null) {
                     $harness->apiCase($report, 'bot.get_video(uploaded_video)', fn(Bot $b) => $b->getVideo($videoToken));
@@ -1884,14 +2228,14 @@ function runUploadPhase(Harness $harness, Report $report, array $cfg, ?int $priv
                     ));
                 }
             } else {
-                $report->skip('bot.get_video(uploaded_video)', tr($lang,
+                $report->skipMany(['bot.get_video(uploaded_video)', 'wire.video_type(uploaded_video)'], tr($lang,
                     'send_video_to_chat did not succeed',
                     'send_video_to_chat не завершился успешно'
                 ));
             }
         } else {
-            $report->skip('bot.send_video_to_chat', tr($lang, 'video path was not provided', 'путь к видео не был указан'));
-            $report->skip('bot.get_video(uploaded_video)', tr($lang, 'video path was not provided', 'путь к видео не был указан'));
+            $report->skipMany(['bot.send_video_to_chat', 'bot.get_video(uploaded_video)', 'wire.video_type(uploaded_video)'],
+                tr($lang, 'video path was not provided', 'путь к видео не был указан'));
         }
 
         if ($cfg['upload_audio_path'] !== null) {
@@ -1912,6 +2256,7 @@ function runUploadPhase(Harness $harness, Report $report, array $cfg, ?int $priv
             'bot.send_image_to_chat',
             'bot.send_video_to_chat',
             'bot.get_video(uploaded_video)',
+            'wire.video_type(uploaded_video)',
             'bot.send_audio_to_chat',
         ], tr($lang, 'private chat is not available', 'личный чат недоступен'));
     }
@@ -1924,24 +2269,38 @@ function runWebhookPhase(Harness $harness, Report $report, array $cfg): void
     $lang = $cfg['lang'];
     printSection(tr($lang, 'Webhook', 'Webhook'));
 
-    $harness->apiCase($report, 'bot.get_subscriptions', fn(Bot $b) => $b->getSubscriptions());
+    $subscriptions = $harness->apiCase($report, 'bot.get_subscriptions', fn(Bot $b) => $b->getSubscriptions());
 
-    if ($cfg['webhook_url'] === null) {
-        $report->skipMany(['bot.subscribe', 'bot.unsubscribe'],
-            tr($lang, 'webhook URL was not provided', 'webhook URL не был указан'));
+    $url = $cfg['webhook_url'];
+    $skipReason = null;
+    if ($cfg['transport'] === TRANSPORT_WEBHOOK) {
+        $skipReason = tr($lang, 'a webhook is used for receiving test updates', 'вебхук используется для приёма тестовых событий');
+    } elseif ($url === null) {
+        $skipReason = tr($lang, 'no webhook URL was provided', 'не указан URL для проверки вебхука');
+    } elseif ($subscriptions === null || findWebhookSubscription($subscriptions->subscriptions, $url) !== null) {
+        $skipReason = tr($lang,
+            'the webhook URL is already subscribed or could not be checked',
+            'для URL уже есть подписка или проверить её наличие не удалось'
+        );
+    }
+    if ($skipReason !== null) {
+        $report->skipMany(['bot.subscribe', 'bot.unsubscribe'], $skipReason);
         return;
     }
 
-    $url    = $cfg['webhook_url'];
     $secret = $cfg['webhook_secret'];
 
-    $harness->apiCase($report, 'bot.subscribe', function (Bot $b) use ($url, $secret) {
+    $subscribed = $harness->apiCase($report, 'bot.subscribe', function (Bot $b) use ($url, $secret) {
         $body = new SubscribeBody($url);
         $body->secret = $secret;
         return $b->subscribe($body);
     });
 
-    $harness->apiCase($report, 'bot.unsubscribe', fn(Bot $b) => $b->unsubscribe($url));
+    if ($subscribed !== null) {
+        $harness->apiCase($report, 'bot.unsubscribe', fn(Bot $b) => $b->unsubscribe($url));
+    } else {
+        $report->skip('bot.unsubscribe', tr($lang, 'the temporary subscription was not created', 'временная подписка не создана'));
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1987,24 +2346,88 @@ function runCommandsPhase(Harness $harness, Report $report, string $lang, array 
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Проверить чтение комментариев и, по подтверждению, запись только временного комментария. */
+function runCommentsPhase(Harness $harness, Report $report, array $cfg): void
+{
+    $lang = $cfg['lang'];
+    $postId = $cfg['comment_post_id'];
+    $writeChecks = ['bot.create_comment', 'bot.edit_comment', 'bot.delete_comment'];
+    printSection(tr($lang, 'Channel Comments', 'Комментарии к посту канала'));
+
+    if ($postId === null) {
+        $report->skipMany(['bot.get_comments', 'bot.get_comment', ...$writeChecks], tr($lang,
+            'no channel post ID was provided', 'не указан ID поста канала'
+        ));
+        return;
+    }
+
+    $options = new GetCommentsOptions();
+    $options->count = 50;
+    $comments = $harness->apiCase($report, 'bot.get_comments', fn(Bot $b) => $b->getComments($postId, $options));
+    if ($comments === null) {
+        $report->skipMany(['bot.get_comment', ...$writeChecks], tr($lang,
+            'the comments list could not be read', 'не удалось получить список комментариев'
+        ));
+    } elseif (!confirm($lang, tr($lang,
+        'Create, edit, and delete a temporary comment on this post? Type `y` to continue or leave blank for read-only mode.',
+        'Создать, изменить и удалить временный комментарий к этому посту? Введите `y` или оставьте поле пустым для чтения без записи.'
+    ), false)) {
+        $commentId = $comments->messages[0]->body->mid ?? null;
+        if ($commentId !== null) {
+            $harness->apiCase($report, 'bot.get_comment', fn(Bot $b) => $b->getComment($postId, $commentId));
+        } else {
+            $report->skip('bot.get_comment', tr($lang, 'the post has no comments to read', 'у поста нет комментариев для чтения'));
+        }
+        $report->skipMany($writeChecks, tr($lang, 'read-only mode', 'режим чтения без записи'));
+    } else {
+        $suffix = bin2hex(random_bytes(5));
+        $created = $harness->apiCase($report, 'bot.create_comment', fn(Bot $b) => $b->createComment(
+            $postId, NewCommentBody::text("maxoxide live comment {$suffix}"), true
+        ));
+        if ($created === null) {
+            $report->skipMany(['bot.get_comment', 'bot.edit_comment', 'bot.delete_comment'], tr($lang,
+                'the temporary comment was not created', 'временный комментарий не создан'
+            ));
+        } else {
+            $commentId = $created->body->mid;
+            try {
+                $harness->apiCase($report, 'bot.get_comment', fn(Bot $b) => $b->getComment($postId, $commentId));
+                $harness->apiCase($report, 'bot.edit_comment', fn(Bot $b) => $b->editComment(
+                    $postId, $commentId, NewCommentBody::text("maxoxide edited live comment {$suffix}")
+                ));
+            } finally {
+                $harness->apiCase($report, 'bot.delete_comment', fn(Bot $b) => $b->deleteComment($postId, $commentId));
+            }
+        }
+    }
+}
+
 function runGroupPhase(Harness $harness, Report $report, array $cfg, ?int $knownUserId): void
 {
     $lang = $cfg['lang'];
+    $report->skip('bot.add_members', tr($lang,
+        'MAX restricts POST /chats/{chatId}/members',
+        'MAX ограничивает POST /chats/{chatId}/members'
+    ));
+    $report->skipMany(['bot.remove_member', 'bot.remove_member_with_options(block)'], tr($lang,
+        'safe rollback using add_members is not guaranteed',
+        'восстановление состава группы через add_members не гарантировано'
+    ));
 
     if (!confirm($lang, tr($lang,
         'Run the optional group-chat phase now? Type `y` to continue, anything else to skip.',
         'Запустить необязательный этап с групповым чатом сейчас? Введите `y`, чтобы продолжить, иначе этап будет пропущен.'
     ), false)) {
         $report->skipMany([
-            'manual.group_activation', 'bot.get_chat(group)', 'bot.get_members',
+            'manual.group_activation', 'update.bot_added', 'bot.get_chat(group)', 'bot.get_members',
             'bot.get_members_by_ids', 'bot.get_admins', 'bot.get_my_membership',
             'bot.send_sender_action(typing_on)', 'bot.send_sending_image',
             'bot.send_sending_video', 'bot.send_sending_audio', 'bot.send_sending_file',
             'bot.mark_seen',
             'manual.observe_typing_indicator', 'bot.send_message_to_chat(group)',
             'bot.pin_message', 'bot.get_pinned_message', 'bot.unpin_message',
-            'bot.edit_chat', 'bot.edit_chat(rollback)', 'bot.add_admins', 'bot.remove_admin', 'bot.add_members',
-            'bot.remove_member', 'bot.remove_member_with_options(block)', 'bot.delete_chat', 'bot.leave_chat',
+            'bot.edit_chat', 'bot.edit_chat(rollback)', 'bot.add_admins', 'bot.remove_admin',
+            'bot.delete_chat', 'bot.leave_chat',
         ], tr($lang, 'tester skipped the optional group-chat phase', 'тестер пропустил необязательный этап с групповым чатом'));
         return;
     }
@@ -2039,18 +2462,18 @@ function runGroupPhase(Harness $harness, Report $report, array $cfg, ?int $known
 
     if ($groupChatId === null) {
         $report->skipMany([
-            'bot.get_chat(group)', 'bot.get_members', 'bot.get_members_by_ids', 'bot.get_admins', 'bot.get_my_membership',
+            'update.bot_added', 'bot.get_chat(group)', 'bot.get_members', 'bot.get_members_by_ids', 'bot.get_admins', 'bot.get_my_membership',
             'bot.send_sender_action(typing_on)', 'bot.send_sending_image', 'bot.send_sending_video',
             'bot.send_sending_audio', 'bot.send_sending_file', 'bot.mark_seen',
             'bot.pin_message', 'bot.get_pinned_message', 'bot.unpin_message',
-            'bot.edit_chat', 'bot.add_admins', 'bot.remove_admin', 'bot.add_members', 'bot.remove_member',
-            'bot.remove_member_with_options(block)',
+            'bot.edit_chat', 'bot.add_admins', 'bot.remove_admin',
             'bot.delete_chat', 'bot.leave_chat',
         ], tr($lang, 'group chat was not selected', 'групповой чат не был выбран'));
         return;
     }
 
     echo tr($lang, 'Selected group chat id', 'Выбранный group chat id') . ": {$groupChatId}\n";
+    $harness->reportBotAdded($report, $groupChatId);
 
     $groupChat = $harness->apiCase($report, 'bot.get_chat(group)', fn(Bot $b) => $b->getChat($groupChatId));
 
@@ -2179,53 +2602,6 @@ function runGroupPhase(Harness $harness, Report $report, array $cfg, ?int $known
         ));
     }
 
-    // add/remove member
-    $memberUserId = promptOptionalInt($lang, tr($lang,
-        'Enter a user_id for bot.add_members/bot.remove_member, or leave blank to skip',
-        'Введите user_id для bot.add_members/bot.remove_member, или оставьте поле пустым для пропуска'
-    ));
-    if ($memberUserId !== null) {
-        $added = $harness->apiCase($report, 'bot.add_members',
-            fn(Bot $b) => $b->addMembers($groupChatId, [$memberUserId]));
-        if ($added !== null) {
-            $harness->apiCase($report, 'bot.remove_member',
-                fn(Bot $b) => $b->removeMember($groupChatId, $memberUserId));
-        } else {
-            $report->skip('bot.remove_member', tr($lang, 'bot.add_members did not succeed', 'bot.add_members не завершился успешно'));
-        }
-    } else {
-        $reason = tr($lang, 'tester did not provide a user_id', 'тестер не указал user_id');
-        $report->skip('bot.add_members', $reason);
-        $report->skip('bot.remove_member', $reason);
-    }
-
-    $blockUserId = promptOptionalInt($lang, tr($lang,
-        'Optional destructive probe: enter a user_id for bot.remove_member_with_options(block=true), or leave blank to skip',
-        'Опциональная destructive-проверка: введите user_id для bot.remove_member_with_options(block=true), или оставьте поле пустым для пропуска'
-    ));
-    if ($blockUserId !== null) {
-        if (typedConfirmation(
-            tr($lang,
-                'Type `BLOCK` to confirm removing this user with block=true',
-                'Введите `BLOCK`, чтобы подтвердить удаление этого пользователя с block=true'
-            ),
-            'BLOCK'
-        )) {
-            $harness->apiCase($report, 'bot.remove_member_with_options(block)',
-                fn(Bot $b) => $b->removeMemberWithOptions($groupChatId, $blockUserId, RemoveMemberOptions::block(true)));
-        } else {
-            $report->skip('bot.remove_member_with_options(block)', tr($lang,
-                'tester did not confirm block=true removal',
-                'тестер не подтвердил удаление с block=true'
-            ));
-        }
-    } else {
-        $report->skip('bot.remove_member_with_options(block)', tr($lang,
-            'tester did not provide a user_id',
-            'тестер не указал user_id'
-        ));
-    }
-
     // delete_chat (disposable)
     $deleteChatId = promptOptionalInt($lang, tr($lang,
         'Enter a disposable chat_id for bot.delete_chat, or leave blank to skip',
@@ -2317,85 +2693,26 @@ function runOptionalDialogEventsPhase(Harness $harness, Report $report, array $c
 // Entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Language selection
-while (true) {
-    $langInput = prompt('Select language / Выберите язык [en/ru] [en]');
-    $langInput = strtolower(trim($langInput));
-    if ($langInput === '' || in_array($langInput, ['en', 'eng', 'english'], true)) {
-        $lang = 'en';
-        break;
+/** Синхронизировать маркер опроса и проверить нефильтрованные и фильтрованные обновления. */
+function prepareUpdateChecks(Harness $harness, Report $report, array $cfg): bool
+{
+    $lang = $cfg['lang'];
+    if ($cfg['transport'] === TRANSPORT_WEBHOOK) {
+        $report->skipMany([
+            'bot.get_updates', 'bot.get_updates_raw',
+            'bot.get_updates_with_types(message_created)', 'bot.get_updates_raw_with_types(message_callback)',
+        ], tr($lang, 'updates are delivered through a webhook', 'обновления доставляются через вебхук'));
+        return true;
     }
-    if (in_array($langInput, ['ru', 'rus', 'russian', 'рус', 'русский'], true)) {
-        $lang = 'ru';
-        break;
-    }
-    echo "Expected `en` or `ru` / Ожидается `en` или `ru`.\n";
-}
-
-$cfg = promptConfig($lang);
-$bot = new Bot($cfg['token']);
-$report = new Report();
-$webhookReceiver = null;
-if ($cfg['transport'] === TRANSPORT_WEBHOOK) {
-    try {
-        $webhookReceiver = new LocalWebhookReceiver($cfg['webhook_listen_addr'] ?? '0.0.0.0:8080', $cfg['webhook_secret']);
-        echo tr($lang, 'Local webhook receiver listening on', 'Локальный webhook receiver слушает')
-            . ' ' . $webhookReceiver->localAddress() . "\n";
-    } catch (Throwable $e) {
-        $report->fail('manual.webhook_receiver_ready', $e->getMessage());
-        $report->printSummary($lang);
-        exit(1);
-    }
-}
-$harness = new Harness($bot, $cfg['request_delay'], max(1, $cfg['poll_timeout']), $lang, $cfg['transport'], $webhookReceiver);
-
-printSection(tr($lang, 'Live Test', 'Живой тест'));
-echo tr($lang,
-        "Interactive real-API run with transport {$cfg['transport']}, request delay {$cfg['request_delay']} ms, polling timeout {$cfg['poll_timeout']} s.",
-        "Интерактивный прогон по реальному API: transport {$cfg['transport']}, задержка между запросами {$cfg['request_delay']} мс, polling timeout {$cfg['poll_timeout']} c."
-    ) . "\n";
-
-// get_me
-$me = $harness->apiCase($report, 'bot.get_me', fn(Bot $b) => $b->getMe());
-if ($me === null) {
-    $report->printSummary($lang);
-    exit(1);
-}
-echo tr($lang, 'Authenticated as', 'Аутентификация выполнена как') . ' @' . ($me->username ?? tr($lang, 'unknown', 'неизвестно')) . "\n";
-
-if ($cfg['channel_link'] !== null) {
-    runGetChatByLinkProbe($harness, $report, $lang, $cfg['channel_link']);
-} else {
-    $report->skip('bot.get_chat_by_link', tr(
-        $lang,
-        'tester did not provide a public channel link',
-        'тестер не указал публичную ссылку канала'
-    ));
-}
-
-$disabledWebhookSubscriptions = [];
-if ($cfg['transport'] === TRANSPORT_LONG_POLLING) {
-    $prepared = prepareLongPollingPhase($harness, $report, $cfg);
-    if ($prepared === null) {
-        $report->printSummary($lang);
-        exit(1);
-    }
-    $disabledWebhookSubscriptions = $prepared;
-} elseif (!prepareWebhookPhase($harness, $report, $cfg)) {
-    $report->printSummary($lang);
-    exit(1);
-}
-
-// Flush backlog
-if ($cfg['transport'] === TRANSPORT_LONG_POLLING) {
     try {
         $drained = $harness->flushUpdates();
-        $report->pass('bot.get_updates', tr($lang, "marker synchronized, drained {$drained} backlog update(s)", "marker синхронизирован, очищено {$drained} backlog-обновлений"));
-    } catch (\Throwable $e) {
+        $report->pass('bot.get_updates', tr($lang,
+            "marker synchronized; discarded {$drained} pending updates",
+            "маркер синхронизирован; пропущено обновлений из очереди: {$drained}"
+        ));
+    } catch (Throwable $e) {
         $report->fail('bot.get_updates', $e->getMessage());
-        restoreDisabledWebhooks($harness, $report, $cfg, $disabledWebhookSubscriptions);
-        $report->printSummary($lang);
-        exit(1);
+        return false;
     }
 
     $rawResponse = $harness->apiCase($report, 'bot.get_updates_raw',
@@ -2413,32 +2730,101 @@ if ($cfg['transport'] === TRANSPORT_LONG_POLLING) {
     if ($rawFiltered !== null && $rawFiltered->marker !== null) {
         $harness->setMarker($rawFiltered->marker);
     }
-} else {
-    $reason = tr($lang, 'live test is running in webhook transport mode', 'live-тест запущен в webhook-режиме транспорта');
-    $report->skip('bot.get_updates', $reason);
-    $report->skip('bot.get_updates_raw', $reason);
-    $report->skip('bot.get_updates_with_types(message_created)', $reason);
-    $report->skip('bot.get_updates_raw_with_types(message_callback)', $reason);
+
+    return true;
 }
 
-// Run all phases
-$privateState = runPrivatePhase($harness, $report, $cfg);
-runUploadPhase($harness, $report, $cfg, $privateState['chat_id'], $privateState['user_id']);
-if ($cfg['transport'] === TRANSPORT_LONG_POLLING) {
-    runWebhookPhase($harness, $report, $cfg);
-} else {
-    $reason = tr($lang, 'webhook transport subscription is kept active for manual waits', 'webhook transport subscription оставлена активной для ручных ожиданий');
-    $report->skip('bot.get_subscriptions', $reason);
-    $report->skip('bot.subscribe', $reason);
-    $report->skip('bot.unsubscribe', $reason);
-}
-runCommandsPhase($harness, $report, $lang, $me->commands ?? []);
-runGroupPhase($harness, $report, $cfg, $privateState['user_id']);
-if ($privateState['chat_id'] !== null) {
-    runOptionalDialogEventsPhase($harness, $report, $cfg, $privateState['chat_id']);
+/** Выбрать язык интерактивного запуска. */
+function promptLanguage(): string
+{
+    do {
+        $value = strtolower(prompt('Select language / Выберите язык [en/ru] [en]'));
+        $lang = null;
+        if ($value === '' || in_array($value, ['en', 'eng', 'english'], true)) {
+            $lang = 'en';
+        } elseif (in_array($value, ['ru', 'rus', 'russian', 'рус', 'русский'], true)) {
+            $lang = 'ru';
+        } else {
+            echo "Expected `en` or `ru` / Ожидается `en` или `ru`.\n";
+        }
+    } while ($lang === null);
+
+    return $lang;
 }
 
-restoreDisabledWebhooks($harness, $report, $cfg, $disabledWebhookSubscriptions);
+/** Запустить сценарии и вернуть код завершения после попытки восстановить вебхуки. */
+function runLiveTest(): int
+{
+    $lang = promptLanguage();
+    $cfg = promptConfig($lang);
+    $bot = new Bot($cfg['token']);
+    $report = new Report();
+    $webhookReceiver = null;
+    $webhookRegistration = null;
+    if ($cfg['transport'] === TRANSPORT_WEBHOOK) {
+        try {
+            $webhookReceiver = new LocalWebhookReceiver($cfg['webhook_listen_addr'], $cfg['webhook_secret']);
+            echo tr($lang, 'Local webhook receiver listening on', 'Локальный приёмник вебхуков слушает')
+                . ' ' . $webhookReceiver->localAddress() . "\n";
+        } catch (Throwable $e) {
+            $report->fail('manual.webhook_receiver_ready', $e->getMessage());
+            $report->printSummary($lang);
+            return 1;
+        }
+    }
+    $harness = new Harness($bot, $cfg['request_delay'], max(1, $cfg['poll_timeout']), $lang, $cfg['transport'], $webhookReceiver);
 
-$report->printSummary($lang);
-exit($report->hasFailures() ? 1 : 0);
+    printSection(tr($lang, 'Live Test', 'Проверка реального API'));
+    echo tr($lang,
+        "Transport: {$cfg['transport']}; request delay: {$cfg['request_delay']} ms; polling timeout: {$cfg['poll_timeout']} s.",
+        "Транспорт: {$cfg['transport']}; задержка между запросами: {$cfg['request_delay']} мс; тайм-аут опроса: {$cfg['poll_timeout']} с."
+    ) . "\n";
+    $me = $harness->apiCase($report, 'bot.get_me', fn(Bot $b) => $b->getMe());
+    if ($me === null) {
+        $report->printSummary($lang);
+        return 1;
+    }
+    echo tr($lang, 'Authenticated as', 'Выполнен вход от имени') . ' @'
+        . ($me->username ?? tr($lang, 'unknown', 'неизвестно')) . "\n";
+
+    if ($cfg['channel_link'] !== null) {
+        runGetChatByLinkProbe($harness, $report, $lang, $cfg['channel_link']);
+    } else {
+        $report->skip('bot.get_chat_by_link', tr($lang, 'no public channel link was provided', 'не указана публичная ссылка на канал'));
+    }
+    runCommentsPhase($harness, $report, $cfg);
+
+    $disabledWebhookSubscriptions = [];
+    if ($cfg['transport'] === TRANSPORT_LONG_POLLING) {
+        $disabledWebhookSubscriptions = prepareLongPollingPhase($harness, $report, $cfg);
+        $ready = $disabledWebhookSubscriptions !== null;
+    } else {
+        $ready = prepareWebhookPhase($harness, $report, $cfg, $webhookRegistration);
+    }
+
+    try {
+        if ($ready && prepareUpdateChecks($harness, $report, $cfg)) {
+            $privateState = runPrivatePhase($harness, $report, $cfg);
+            runUploadPhase($harness, $report, $cfg, $privateState['chat_id'], $privateState['user_id']);
+            runWebhookPhase($harness, $report, $cfg);
+            runCommandsPhase($harness, $report, $lang, $me->commands ?? []);
+            runGroupPhase($harness, $report, $cfg, $privateState['user_id']);
+            if ($privateState['chat_id'] !== null) {
+                runOptionalDialogEventsPhase($harness, $report, $cfg, $privateState['chat_id']);
+            }
+        }
+    } catch (Throwable $e) {
+        $report->fail('live_test', $e->getMessage());
+    } finally {
+        cleanupWebhookRegistration($harness, $report, $cfg, $webhookRegistration);
+        restoreDisabledWebhooks($harness, $report, $cfg, $disabledWebhookSubscriptions ?? []);
+    }
+
+    $report->printSummary($lang);
+
+    return !$ready || $report->hasFailures() ? 1 : 0;
+}
+
+if (PHP_SAPI === 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
+    exit(runLiveTest());
+}

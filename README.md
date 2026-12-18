@@ -7,12 +7,12 @@
 
 Production-oriented synchronous PHP SDK for the [MAX messenger](https://max.ru) Bot API.
 
-[Russian README](README.ru.md) | [English guides](docs/en/README.md) | [Russian guides](docs/ru/README.md) | [API support](API_SUPPORT.md) | [v3 migration](MIGRATION.md)
+[Russian README](README.ru.md) | [English guides](docs/en/README.md) | [Russian guides](docs/ru/README.md) | [API support](API_SUPPORT.md) | [v5 migration](MIGRATION.md)
 
 ## Install
 
 ```bash
-composer require mammothcoding/maxoxide:^3.0
+composer require mammothcoding/maxoxide:^5.0
 ```
 
 Requires PHP 7.4+, `ext-curl`, and `ext-json`. The package has no third-party runtime dependencies.
@@ -50,8 +50,9 @@ MAX recommends HTTPS webhooks for production. Long polling is intended for devel
 ## Highlights
 
 - Typed messages, chats, members, callbacks, constructed-message events, comments, subscriptions, and uploads.
+- Message pagination with `before`/`after` and typed photo, video, and audio metadata.
 - Structured exceptions with HTTP status, MAX code, bounded raw diagnostics, and `Retry-After` support.
-- Secure builder with deterministic CA trust, timeouts, HTTP/SOCKS proxy, retries, local rate limits, and safe custom endpoints.
+- Secure builder with deterministic CA trust, timeouts, HTTP/SOCKS proxy, retries, local rate limits, safe custom endpoints, and opt-out client identification.
 - File-backed multipart and resumable `Content-Range` uploads with active-chunk retry, progress, and cancellation.
 - Exact command parsing, composable filters, middleware, class-keyed state, scheduled tasks, and cooperative shutdown.
 - Bounded plain-PHP webhook receiver with constant-time secret verification.
@@ -96,7 +97,7 @@ php examples/<name>.php
 - Use `chatId` for a concrete dialog/group/channel and `userId` for a global MAX user.
 - Never send a bot token in a query parameter. maxoxide-php uses the `Authorization` header.
 - Do not disable TLS verification. The managed client includes the required Russian trust root.
-- Comments are typed, but MAX currently marks all five methods temporarily unavailable.
+- MAX restricts `addMembers()`. Handle access errors and per-user failures.
 - Digital ID is an experimental partner integration without live-service verification. Validate its endpoint, authorization, and caller-owned models against current onboarding documentation before production use.
 
 Read [SECURITY.md](SECURITY.md), [API_SUPPORT.md](API_SUPPORT.md), and [CHANGELOG.md](CHANGELOG.md) before production deployment.

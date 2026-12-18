@@ -2,6 +2,46 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.0.0] - 2026-12-18
+
+### EN
+
+This release brings the PHP SDK in line with Rust `maxoxide` 5.0.0 and the current MAX API. PHP 7.4 remains supported without third-party runtime dependencies.
+
+#### Changed
+
+- `bot_added` is typed even when MAX omits `user`; callers must handle `$update->user === null`. Legacy events with `user` still work.
+- A top-level `success: false` now throws `ApiException` for Bot API and upload responses, including HTTP `2xx`.
+- `addMembers()` remains available. MAX restricts access; handle API errors and check per-user failures on successful responses.
+- Upload helpers reject empty or oversized content, filenames longer than 255 Unicode characters, and multipart part headers over 512 bytes. Temporary network or server failures from `POST /uploads` are eligible for retry.
+
+#### Added
+
+- Typed comment and bot administrator permission events with matching `Dispatcher` handlers. The five comments CRUD methods follow the active API.
+- `GetMessagesOptions` for `before`/`after` pagination; existing `from`/`to` signatures remain available.
+- `AnswerCallbackOptions` for the `disable_link_preview` query parameter on callback answers. The legacy `notification` field is deprecated but still serialized.
+- Typed photo, video and audio payloads and top-level video/audio metadata, with legacy parsing and canonical serialization through `Attachment::toArray()`.
+- Bot API `X-Max-Client-*` identification headers with customization and opt-out; signed uploads do not receive these headers.
+
+### RU
+
+Релиз синхронизирует PHP SDK с Rust `maxoxide` 5.0.0 и актуальным MAX API. Поддержка PHP 7.4 и отсутствие сторонних зависимостей времени выполнения сохранены.
+
+#### Изменено
+
+- `bot_added` распознаётся и без поля `user`; обработчики должны учитывать `$update->user === null`. События прежнего формата с `user` по-прежнему поддерживаются.
+- Ответы Bot API и сервера загрузки с верхнеуровневым `success: false` вызывают `ApiException`, даже если HTTP-статус входит в диапазон `2xx`.
+- `addMembers()` доступен, но MAX ограничивает доступ к методу. Обрабатывайте ошибки API и проверяйте отказы для отдельных пользователей даже в успешном ответе.
+- Методы загрузки отклоняют пустое и слишком большое содержимое, имена длиннее 255 Unicode-символов и заголовки multipart-части больше 512 байт. `POST /uploads` можно повторить после временного сбоя сети или сервера.
+
+#### Добавлено
+
+- Типизированные события комментариев и изменения прав администратора бота с обработчиками `Dispatcher`. Пять методов CRUD комментариев используют действующий API.
+- `GetMessagesOptions` для пагинации `before`/`after`; сигнатуры с `from`/`to` сохранены.
+- `AnswerCallbackOptions` для параметра `disable_link_preview` при ответе на нажатие кнопки. Поле `notification` устарело, но по-прежнему сериализуется.
+- Типизированные данные фото, видео и аудио, верхнеуровневые метаданные видео и аудио, чтение прежнего формата и сериализация в актуальный через `Attachment::toArray()`.
+- Заголовки идентификации `X-Max-Client-*` с настройкой и отключением. На подписанные адреса загрузки они не передаются.
+
 ## [3.0.0] - 2026-08-24
 
 ### EN

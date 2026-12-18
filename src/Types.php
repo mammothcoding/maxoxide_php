@@ -56,6 +56,13 @@ class AttachmentKind
     public const UNKNOWN = 'unknown';
 }
 
+/** Известные типы видео MAX. Новые значения сохраняются как строки. */
+class VideoType
+{
+    public const REGULAR = 'video';
+    public const VIDEO_MESSAGE = 'video_message';
+}
+
 /** Chat administrator permission values. Unknown future values are preserved as strings. */
 class ChatAdminPermission
 {
@@ -539,15 +546,21 @@ class Recipient
  */
 class Attachment
 {
+    private const VIDEO_METADATA = ['thumbnail', 'width', 'height', 'duration', 'video_type'];
+    private const AUDIO_METADATA = ['transcription'];
+
     public string $type;
     private bool $unknown = false;
-    /** @var array<string, mixed>|null */
+    /** @var array<string, mixed>|null Поля вложения в прежнем объединённом представлении. */
     public ?array $payload = null;
+    public ?PhotoAttachmentPayload $photo = null;
+    public ?MediaAttachmentPayload $media = null;
 
     public ?string $url = null;
     public ?string $token = null;
     public ?int $photoId = null;
     public ?VideoThumbnail $thumbnail = null;
+    public ?string $videoType = null;
     public ?int $duration = null;
     public ?string $transcription = null;
     public ?string $filename = null;
@@ -583,6 +596,11 @@ class Attachment
         $type = (string) ($d['type'] ?? AttachmentKind::UNKNOWN);
         $a = new self($type);
         $payload = self::mergedPayload($d);
+        foreach (self::topLevelMediaFields($type) as $field) {
+            if (array_key_exists($field, $d)) {
+                $payload[$field] = $d[$field];
+            }
+        }
         $a->payload = $payload;
 
         $malformed = ($type === AttachmentKind::STICKER && !isset($payload['code']))
@@ -600,6 +618,16 @@ class Attachment
             case AttachmentKind::IMAGE:
             case AttachmentKind::VIDEO:
             case AttachmentKind::AUDIO:
+                if ($type === AttachmentKind::IMAGE) {
+                    $a->photo = PhotoAttachmentPayload::fromArray($payload);
+                } else {
+                    $nested = isset($d['payload']) && is_array($d['payload']) ? $d['payload'] : [];
+                    $nested += array_intersect_key($payload, ['url' => true, 'token' => true]);
+                    $a->media = MediaAttachmentPayload::fromArray(array_diff_key(
+                        $nested,
+                        array_flip(self::topLevelMediaFields($type))
+                    ));
+                }
                 $a->url = isset($payload['url']) ? (string) $payload['url'] : null;
                 $a->token = isset($payload['token']) ? (string) $payload['token'] : null;
                 $a->photoId = isset($payload['photo_id']) ? (int) $payload['photo_id'] : null;
@@ -610,6 +638,9 @@ class Attachment
                 $a->height = isset($payload['height']) ? (int) $payload['height'] : null;
                 $a->duration = isset($payload['duration']) ? (int) $payload['duration'] : null;
                 $a->transcription = isset($payload['transcription']) ? (string) $payload['transcription'] : null;
+                if ($type === AttachmentKind::VIDEO && is_string($payload['video_type'] ?? null)) {
+                    $a->videoType = $payload['video_type'];
+                }
                 break;
             case AttachmentKind::FILE:
                 $a->url = isset($payload['url']) ? (string) $payload['url'] : null;
@@ -662,6 +693,34 @@ class Attachment
         }
 
         return $a;
+    }
+
+    /** Вернуть представление MAX с метаданными видео и аудио на верхнем уровне. */
+    public function toArray(): array
+    {
+        if ($this->raw !== []) {
+            return $this->raw;
+        }
+
+        $type = $this->type;
+        $payload = $this->photo !== null ? $this->photo->toArray() : ($this->payload ?? []);
+        $metadata = [];
+        if ($type === AttachmentKind::VIDEO || $type === AttachmentKind::AUDIO) {
+            if ($this->media !== null) {
+                $payload = $this->media->toArray();
+            }
+            $payload = array_diff_key($payload, array_flip(self::topLevelMediaFields($type)));
+            $metadata = $type === AttachmentKind::VIDEO ? [
+                'thumbnail' => $this->thumbnail !== null ? ['url' => $this->thumbnail->url] : null,
+                'width' => $this->width,
+                'height' => $this->height,
+                'duration' => $this->duration,
+                'video_type' => $this->videoType,
+            ] : ['transcription' => $this->transcription];
+        }
+
+        return ['type' => $type, 'payload' => $payload !== [] ? $payload : (object) []]
+            + array_filter($metadata, static fn($value): bool => $value !== null);
     }
 
     /** Return this attachment's dispatcher kind. */
@@ -732,6 +791,13 @@ class Attachment
         }
 
         return $payload;
+    }
+
+    /** @return string[] Поля, которые MAX передаёт вне `payload`. */
+    private static function topLevelMediaFields(string $type): array
+    {
+        return $type === AttachmentKind::VIDEO ? self::VIDEO_METADATA
+            : ($type === AttachmentKind::AUDIO ? self::AUDIO_METADATA : []);
     }
 }
 
@@ -1091,6 +1157,42 @@ class MessageList
     }
 }
 
+/** Параметры пагинации `GET /messages`; метки времени Unix задаются в миллисекундах. */
+class GetMessagesOptions
+{
+    public ?int $count;
+    public ?int $before;
+    public ?int $after;
+
+    /** Задать размер страницы и необязательные границы по времени. */
+    public function __construct(?int $count = null, ?int $before = null, ?int $after = null)
+    {
+        $this->count = $count;
+        $this->before = $before;
+        $this->after = $after;
+    }
+
+    /** Проверить параметры и включить в запрос только указанные значения. */
+    public function toQueryArray(): array
+    {
+        if ($this->count !== null && ($this->count < 1 || $this->count > 100)) {
+            throw new ValidationException('count', 'must be between 1 and 100');
+        }
+        if ($this->before !== null && $this->before < 0) {
+            throw new ValidationException('before', 'must not be negative');
+        }
+        if ($this->after !== null && $this->after < 0) {
+            throw new ValidationException('after', 'must not be negative');
+        }
+
+        return array_filter([
+            'count' => $this->count,
+            'before' => $this->before,
+            'after' => $this->after,
+        ], static fn(?int $value): bool => $value !== null);
+    }
+}
+
 /** Text and markup carried by a channel-post comment. */
 class CommentMessageBody
 {
@@ -1429,7 +1531,7 @@ class Button
         return $b;
     }
 
-    /** Create a clipboard button. */
+    /** Создать кнопку копирования текста. Некоторые приложения MAX не отображают её. */
     public static function clipboard(string $text, string $payload): self
     {
         $b = new self('clipboard', $text);
@@ -1965,6 +2067,10 @@ class NewMessageBody
     /** @var NewAttachment[]|null */
     public ?array $attachments = null;
     public ?NewMessageLink $link = null;
+    /**
+     * `null` и `true` включают стандартное уведомление. MAX принимает `false`
+     * только для диалогов и групп; поведение зависит от приложения MAX.
+     */
     public ?bool $notify = null;
     public ?string $format = null;
 
@@ -2048,7 +2154,7 @@ class NewMessageBody
         return $this->withLink(LinkType::FORWARD, $messageId);
     }
 
-    /** Set whether MAX should notify recipients about this message. */
+    /** Задать режим уведомлений без локальной проверки типа чата. */
     public function withNotify(bool $notify): self
     {
         $this->notify = $notify;
@@ -2164,6 +2270,7 @@ class AnswerCallbackBody
 {
     public string $callbackId;
     public ?NewMessageBody $message = null;
+    /** @deprecated Используйте `$message`. Поле по-прежнему передаётся для совместимости. */
     public ?string $notification = null;
 
     public function __construct(string $callbackId)
@@ -2183,6 +2290,29 @@ class AnswerCallbackBody
         }
 
         return $d;
+    }
+}
+
+/** Параметры запроса `POST /answers`. */
+class AnswerCallbackOptions
+{
+    public ?bool $disableLinkPreview = null;
+
+    /** Задать режим предпросмотра ссылок в заменяющем сообщении. */
+    public static function disableLinkPreview(bool $disable): self
+    {
+        $options = new self();
+        $options->disableLinkPreview = $disable;
+
+        return $options;
+    }
+
+    /** Сериализовать флаг для строки запроса MAX. */
+    public function toQueryArray(): array
+    {
+        return $this->disableLinkPreview === null ? [] : [
+            'disable_link_preview' => $this->disableLinkPreview ? 'true' : 'false',
+        ];
     }
 }
 
@@ -2497,7 +2627,7 @@ class VideoUrls
     }
 }
 
-/** Photo payload used by video thumbnails and chat edit icon. */
+/** Данные входящего изображения, значка чата или эскиза из `GET /videos/{videoToken}`. */
 class PhotoAttachmentPayload
 {
     public ?string $url = null;
@@ -2544,6 +2674,34 @@ class PhotoAttachmentPayload
         }
 
         return $d;
+    }
+}
+
+/** Вложенные данные полученного видео или аудио. */
+class MediaAttachmentPayload
+{
+    public ?string $url = null;
+    public ?string $token = null;
+    /** @var array<string, mixed> */
+    public array $extra = [];
+
+    /** Извлечь URL и токен, сохраняя неизвестные поля `payload`. */
+    public static function fromArray(array $data): self
+    {
+        $payload = new self();
+        $payload->url = isset($data['url']) ? (string) $data['url'] : null;
+        $payload->token = isset($data['token']) ? (string) $data['token'] : null;
+        $payload->extra = array_diff_key($data, ['url' => true, 'token' => true]);
+
+        return $payload;
+    }
+
+    /** Вернуть вложенные данные без вынесенных метаданных видео и аудио. */
+    public function toArray(): array
+    {
+        return array_filter(['url' => $this->url, 'token' => $this->token],
+            static fn(?string $value): bool => $value !== null
+        ) + $this->extra;
     }
 }
 

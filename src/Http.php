@@ -273,6 +273,12 @@ class CurlResponse
         $this->body = $body;
         $this->headers = $headers;
     }
+
+    /** Проверить диапазон HTTP `2xx` независимо от тела ответа. */
+    public function isHttpSuccess(): bool
+    {
+        return $this->status >= 200 && $this->status < 300;
+    }
 }
 
 /** @internal Synchronous sliding-window rate limiters. */
@@ -403,6 +409,9 @@ class CurlExecutor
             'Authorization: ' . $this->configuration->token,
             'Accept: application/json',
         ];
+        foreach ($this->configuration->telemetryHeaders as $name => $value) {
+            $headers[] = "{$name}: {$value}";
+        }
         if ($encodedBody !== null) {
             $headers[] = 'Content-Type: application/json';
         }
@@ -550,24 +559,37 @@ class CurlExecutor
         CurlOptionPolicy::apply($handle, $this->configuration->curlOptions);
     }
 
-    /** Decode a success response or construct a structured API exception. */
+    /** Разобрать ответ Bot API, сохраняя различие между ошибкой API и некорректным JSON. */
     private function parseApiResponse(CurlResponse $response)
     {
-        if ($response->status < 200 || $response->status >= 300) {
-            throw self::apiException($response);
-        }
-
         try {
-            return json_decode($response->body, true, 512, JSON_THROW_ON_ERROR);
+            $flags = $response->isHttpSuccess() ? JSON_THROW_ON_ERROR : 0;
+            $decoded = json_decode($response->body, true, 512, $flags);
         } catch (JsonException $error) {
             throw new InvalidResponseException('MAX API returned invalid JSON', $response->status, $error);
         }
+        self::assertApiSuccess($response, $decoded);
+
+        return $decoded;
     }
 
-    /** Build a structured API exception from a non-success API or upload response. */
-    public static function apiException(CurlResponse $response): ApiException
+    /**
+     * Проверить HTTP-статус и явный отказ MAX в ответе Bot API или сервера загрузки.
+     *
+     * @param mixed $decoded
+     */
+    public static function assertApiSuccess(CurlResponse $response, $decoded): void
     {
-        $decoded = json_decode($response->body, true);
+        $data = is_array($decoded) ? $decoded : null;
+        if (!$response->isHttpSuccess() || ($data['success'] ?? null) === false) {
+            throw self::apiException($response, $data);
+        }
+    }
+
+    /** Собрать структурированную ошибку из HTTP-ответа. */
+    public static function apiException(CurlResponse $response, ?array $decoded = null): ApiException
+    {
+        $decoded = $decoded ?? json_decode($response->body, true);
         $maxCode = is_array($decoded) && isset($decoded['code']) && is_string($decoded['code'])
             ? $decoded['code']
             : null;
@@ -582,8 +604,12 @@ class CurlExecutor
             }
         }
         if ($message === null || $message === '') {
-            $trimmed = trim(self::truncateUnicode($response->body, 1024));
-            $message = $trimmed !== '' ? $trimmed : "HTTP {$response->status}";
+            if ($response->isHttpSuccess()) {
+                $message = 'MAX API reported success=false';
+            } else {
+                $trimmed = trim(self::truncateUnicode($response->body, 1024));
+                $message = $trimmed !== '' ? $trimmed : "HTTP {$response->status}";
+            }
         }
 
         $retryAfter = null;
@@ -603,20 +629,19 @@ class CurlExecutor
         );
     }
 
-    /** Return true when the request can safely be retried. */
+    /** Проверить, можно ли безопасно повторить запрос при временном сбое. */
     private function isRetryable(string $method, string $path, MaxException $error): bool
     {
+        $canRetry = $method !== 'POST' || $path === '/uploads';
         if ($error instanceof ApiException && $error->isAttachmentNotReady()) {
-            return $method === 'POST' && $path === '/messages';
-        }
-        if ($error instanceof ApiException && $error->isRateLimited()) {
-            return true;
-        }
-        if ($error instanceof ApiException && $error->isServerError()) {
-            return $method !== 'POST';
+            $retry = $method === 'POST' && $path === '/messages';
+        } elseif ($error instanceof ApiException) {
+            $retry = $error->isRateLimited() || ($canRetry && $error->isServerError());
+        } else {
+            $retry = $canRetry && $error instanceof TransportException;
         }
 
-        return $error instanceof TransportException && $method !== 'POST';
+        return $retry;
     }
 
     /** Validate and normalize an HTTP method token. */

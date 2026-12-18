@@ -16,7 +16,7 @@ These guides complement the public PHP API. Every English guide has an equivalen
 Additional reference documents:
 
 - [API support matrix](../../API_SUPPORT.md)
-- [v2 to v3 migration](../../MIGRATION.md)
+- [Migration to v5](../../MIGRATION.md)
 - [Security policy and deployment guidance](../../SECURITY.md)
 - [Changelog](../../CHANGELOG.md)
 

@@ -10,7 +10,7 @@
 Install the package:
 
 ```bash
-composer require mammothcoding/maxoxide:^3.0
+composer require mammothcoding/maxoxide:^5.0
 ```
 
 Keep the token outside source control:

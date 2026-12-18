@@ -49,6 +49,8 @@ $bot->subscribe($subscription);
 
 Do not run long polling and webhook delivery simultaneously for one bot. Store the secret in a protected environment or secret manager and rotate the subscription and deployment configuration together.
 
+MAX delivers `bot_admin_permissions_changed` only by webhook. Register `Dispatcher::onBotAdminPermissionsChanged()` and include `bot_admin_permissions_changed` in `SubscribeBody::$updateTypes` if the subscription filters events.
+
 ## Status policy
 
 | Outcome | Status | Meaning |

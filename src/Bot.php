@@ -16,6 +16,15 @@ namespace Maxoxide;
 class Bot
 {
     public const DEFAULT_BASE_URL = 'https://platform-api2.max.ru';
+    public const VERSION = '5.0.0';
+    private const MAX_UPLOAD_FILENAME_CHARS = 255;
+    private const MAX_MULTIPART_PART_HEADER_BYTES = 512;
+    private const UPLOAD_SIZE_LIMITS = [
+        UploadType::IMAGE => 50_000_000,
+        UploadType::VIDEO => 250_000_000,
+        UploadType::AUDIO => 256_000_000,
+        UploadType::FILE => 4_000_000_000,
+    ];
 
     private string $token;
     private int $timeoutSec;
@@ -245,33 +254,54 @@ class Bot
     }
 
     /**
-     * GET /messages — Get messages from a chat.
+     * GET /messages — Получить сообщения чата с прежними границами `from` и `to`.
      *
-     * @param int|null $count Max number to return.
-     * @param int|null $from  Start timestamp (ms).
-     * @param int|null $to    End timestamp (ms).
+     * Для пагинации `before`/`after` используйте `getMessagesWithOptions()`.
      */
     public function getMessages(int $chatId, ?int $count = null, ?int $from = null, ?int $to = null): MessageList
     {
-        $q = ['chat_id' => $chatId];
-        if ($count !== null) { $q['count'] = $count; }
-        if ($from  !== null) { $q['from']  = $from;  }
-        if ($to    !== null) { $q['to']    = $to;    }
-        return MessageList::fromArray($this->get('/messages', $q));
+        return $this->getMessagePage(['chat_id' => $chatId], new GetMessagesOptions($count), $from, $to);
     }
 
     /**
-     * GET /messages — Get one or more messages by message IDs.
+     * GET /messages — Получить сообщения по ID с прежними границами `from` и `to`.
      *
      * @param string[] $messageIds
      */
     public function getMessagesByIds(array $messageIds, ?int $count = null, ?int $from = null, ?int $to = null): MessageList
     {
-        $q = ['message_ids' => implode(',', $messageIds)];
-        if ($count !== null) { $q['count'] = $count; }
-        if ($from  !== null) { $q['from']  = $from;  }
-        if ($to    !== null) { $q['to']    = $to;    }
-        return MessageList::fromArray($this->get('/messages', $q));
+        return $this->getMessagePage(['message_ids' => implode(',', $messageIds)], new GetMessagesOptions($count), $from, $to);
+    }
+
+    /** GET /messages — Получить страницу сообщений чата с границами `before`/`after`. */
+    public function getMessagesWithOptions(int $chatId, ?GetMessagesOptions $options = null): MessageList
+    {
+        return $this->getMessagePage(['chat_id' => $chatId], $options ?? new GetMessagesOptions());
+    }
+
+    /**
+     * GET /messages — Получить сообщения по ID с актуальными параметрами пагинации.
+     *
+     * @param string[] $messageIds
+     */
+    public function getMessagesByIdsWithOptions(array $messageIds, ?GetMessagesOptions $options = null): MessageList
+    {
+        return $this->getMessagePage(['message_ids' => implode(',', $messageIds)], $options ?? new GetMessagesOptions());
+    }
+
+    /** Собрать параметры получения сообщений по чату или списку ID. */
+    private function getMessagePage(
+        array $address,
+        GetMessagesOptions $options,
+        ?int $from = null,
+        ?int $to = null
+    ): MessageList {
+        $query = $address + $options->toQueryArray() + array_filter(
+            ['from' => $from, 'to' => $to],
+            static fn(?int $value): bool => $value !== null
+        );
+
+        return MessageList::fromArray($this->get('/messages', $query));
     }
 
     /** GET /videos/{videoToken} — Get video metadata and playback URLs. */
@@ -283,21 +313,27 @@ class Bot
     /** POST /answers — Respond to an inline button callback. */
     public function answerCallback(AnswerCallbackBody $body): SimpleResult
     {
+        return $this->answerCallbackWithOptions($body, new AnswerCallbackOptions());
+    }
+
+    /** POST /answers — Ответить на нажатие кнопки с настройкой предпросмотра ссылок. */
+    public function answerCallbackWithOptions(AnswerCallbackBody $body, AnswerCallbackOptions $options): SimpleResult
+    {
         if ($body->message !== null) {
             $body->message->validate();
         }
         $this->acquireMessageLimit('callback', $body->callbackId);
 
-        return SimpleResult::fromArray(
-            $this->post('/answers', $body->toArray(), ['callback_id' => $body->callbackId])
-        );
+        $query = ['callback_id' => $body->callbackId] + $options->toQueryArray();
+
+        return SimpleResult::fromArray($this->post('/answers', $body->toArray(), $query));
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Comments (currently marked unavailable by MAX)
+    // Комментарии
     // ─────────────────────────────────────────────────────────────────────────
 
-    /** GET /messages/{messageId}/comments — Get comments for a channel post. */
+    /** GET /messages/{messageId}/comments — Боту нужны права администратора `read_all_messages` в канале. */
     public function getComments(string $messageId, ?GetCommentsOptions $options = null): CommentList
     {
         self::requireNonEmptyId('message_id', $messageId);
@@ -537,7 +573,14 @@ class Bot
         );
     }
 
-    /** POST /chats/{chatId}/members — Add members. */
+    /**
+     * POST /chats/{chatId}/members — Добавить участников. MAX ограничивает доступ к методу.
+     *
+     * Обрабатывайте `ApiException` и проверяйте `failedUserIds` и `failedUserDetails`
+     * для отдельных пользователей даже в успешном ответе.
+     *
+     * @param int[] $userIds
+     */
     public function addMembers(int $chatId, array $userIds): SimpleResult
     {
         return SimpleResult::fromArray(
@@ -706,7 +749,7 @@ class Bot
     // File uploads
     // ─────────────────────────────────────────────────────────────────────────
 
-    /** POST /uploads — Get an upload URL for a given file type. */
+    /** POST /uploads — Получить подписанный URL; временные сбои обрабатывает `RetryPolicy`. */
     public function getUploadUrl(string $type): UploadEndpoint
     {
         self::validateUploadType($type);
@@ -744,9 +787,7 @@ class Bot
         string $mime,
         UploadOptions $options
     ): string {
-        $options->validate();
-        $endpoint = $this->getUploadUrl($type);
-        $body = $this->uploadFileToEndpointBody($endpoint, $path, $filename, $mime, $options);
+        [$endpoint, $body] = $this->uploadFileBody($type, $path, $filename, $mime, $options);
 
         return $this->tokenFromUploadResponse($endpoint, $body, $type);
     }
@@ -758,9 +799,9 @@ class Bot
      */
     public function uploadBytes(string $type, string $bytes, string $filename, string $mime): string
     {
-        $endpoint = $this->getUploadUrl($type);
+        [$endpoint, $body] = $this->uploadBytesBody($type, $bytes, $filename, $mime);
 
-        return $this->uploadBytesToEndpoint($endpoint, $bytes, $filename, $mime, $type);
+        return $this->tokenFromUploadResponse($endpoint, $body, $type);
     }
 
     /** Upload an image from disk and send it to a chat. */
@@ -951,9 +992,8 @@ class Bot
         string $mime,
         ?string $text
     ): Message {
-        $endpoint = $this->getUploadUrl($uploadType);
-        $body = $this->uploadFileToEndpointBody(
-            $endpoint,
+        [$endpoint, $body] = $this->uploadFileBody(
+            $uploadType,
             $path,
             $filename,
             $mime,
@@ -976,50 +1016,30 @@ class Bot
         string $mime,
         ?string $text
     ): Message {
-        $endpoint = $this->getUploadUrl($uploadType);
-        $attachment = $this->uploadBytesToEndpointAsAttachment($endpoint, $bytes, $filename, $mime, $uploadType);
+        [$endpoint, $body] = $this->uploadBytesBody($uploadType, $bytes, $filename, $mime);
+        $attachment = $this->attachmentFromUploadResponse($endpoint, $body, $uploadType);
 
         return $this->sendUploadedAttachment($recipientType, $recipientId, $attachment, $text);
     }
 
-    /** Upload bytes to an already-issued upload endpoint and return a token. */
-    private function uploadBytesToEndpoint(
-        UploadEndpoint $endpoint,
-        string $bytes,
-        string $filename,
-        string $mime,
-        string $uploadType
-    ): string {
-        $body = $this->uploadBytesToEndpointBody($endpoint, $bytes, $filename, $mime);
-
-        return $this->tokenFromUploadResponse($endpoint, $body, $uploadType);
-    }
-
-    /** Upload bytes to an already-issued upload endpoint and return a sendable attachment. */
-    private function uploadBytesToEndpointAsAttachment(
-        UploadEndpoint $endpoint,
-        string $bytes,
-        string $filename,
-        string $mime,
-        string $uploadType
-    ): NewAttachment {
-        $body = $this->uploadBytesToEndpointBody($endpoint, $bytes, $filename, $mime);
-
-        return $this->attachmentFromUploadResponse($endpoint, $body, $uploadType);
-    }
-
-    /** Stream or chunk one local file to an already-issued upload endpoint. */
-    private function uploadFileToEndpointBody(
-        UploadEndpoint $endpoint,
+    /**
+     * Проверить локальный файл до запроса URL и отправить его потоково или по частям.
+     *
+     * @return array{UploadEndpoint, string}
+     */
+    private function uploadFileBody(
+        string $type,
         string $path,
         string $filename,
         string $mime,
         UploadOptions $options
-    ): string {
+    ): array {
         $options->validate();
-        $total = self::validateUploadFile($path);
+        self::validateUploadType($type);
+        $total = self::validateUploadFile($path, $type);
         self::validateUploadFilename($filename);
         self::validateUploadMime($mime);
+        $endpoint = $this->getUploadUrl($type);
         self::validateUploadUrl($endpoint->url);
         $this->throwIfUploadCancelled($options);
 
@@ -1027,10 +1047,11 @@ class Bot
             $this->uploadFileByRanges($endpoint, $path, $filename, $total, $options);
             $body = '';
         } else {
+            self::validateMultipartPartHeaders(self::multipartPartHeaders($filename, $mime));
             $body = $this->uploadFileMultipart($endpoint, $path, $filename, $mime, $total, $options);
         }
 
-        return $body;
+        return [$endpoint, $body];
     }
 
     /** Upload a local file as multipart/form-data without loading it into PHP memory. */
@@ -1178,19 +1199,24 @@ class Bot
         }
     }
 
-    /** POST raw bytes as multipart/form-data to a MAX upload endpoint. */
-    private function uploadBytesToEndpointBody(UploadEndpoint $endpoint, string $bytes, string $filename, string $mime): string
+    /**
+     * Проверить данные до запроса URL и отправить их как `multipart/form-data`.
+     *
+     * @return array{UploadEndpoint, string}
+     */
+    private function uploadBytesBody(string $type, string $bytes, string $filename, string $mime): array
     {
-        self::validateUploadUrl($endpoint->url);
+        self::validateUploadType($type);
+        self::validateUploadSize(strlen($bytes), $type, 'bytes');
         self::validateUploadFilename($filename);
         self::validateUploadMime($mime);
+        $partHeaders = self::multipartPartHeaders($filename, $mime);
+        self::validateMultipartPartHeaders($partHeaders);
+        $endpoint = $this->getUploadUrl($type);
+        self::validateUploadUrl($endpoint->url);
 
         $boundary = '----MaxoxideBoundary' . bin2hex(random_bytes(8));
-        $body = "--{$boundary}\r\n";
-        $body .= "Content-Disposition: form-data; name=\"data\"; filename=\"{$filename}\"\r\n";
-        $body .= "Content-Type: {$mime}\r\n\r\n";
-        $body .= $bytes;
-        $body .= "\r\n--{$boundary}--\r\n";
+        $body = "--{$boundary}\r\n{$partHeaders}{$bytes}\r\n--{$boundary}--\r\n";
 
         $response = $this->http->send(
             'POST',
@@ -1203,15 +1229,14 @@ class Bot
             $this->configuration->uploadTimeoutSec
         );
 
-        return self::parseUploadResponse($response);
+        return [$endpoint, self::parseUploadResponse($response)];
     }
 
     /** Return a successful upload body or throw its structured API error. */
     private static function parseUploadResponse(CurlResponse $response): string
     {
-        if ($response->status < 200 || $response->status >= 300) {
-            throw CurlExecutor::apiException($response);
-        }
+        // Отдельная часть возобновляемой загрузки может успешно вернуть пустое тело.
+        CurlExecutor::assertApiSuccess($response, json_decode($response->body, true));
 
         return $response->body;
     }
@@ -1265,9 +1290,10 @@ class Bot
         return $chunk;
     }
 
-    /** Validate that an upload path points to a readable, non-empty regular file. */
-    private static function validateUploadFile(string $path): int
+    /** Проверить доступность файла и получить его размер до сетевого запроса. */
+    private static function validateUploadFile(string $path, string $type): int
     {
+        clearstatcache(true, $path);
         if (!is_file($path)) {
             throw new ValidationException('path', 'value does not point to a file');
         }
@@ -1278,14 +1304,27 @@ class Bot
         if ($size === false) {
             throw new MaxException("Failed to read file metadata: {$path}");
         }
-        if ($size === 0) {
-            throw new ValidationException('path', 'file is empty');
-        }
+        self::validateUploadSize($size, $type, 'path');
 
         return $size;
     }
 
-    /** Reject filenames that could inject multipart or resumable-upload headers. */
+    /** Отклонить пустые данные и проверить десятичный лимит MAX для типа вложения. */
+    private static function validateUploadSize(int $size, string $type, string $field): void
+    {
+        $limit = self::UPLOAD_SIZE_LIMITS[$type];
+        if ($size === 0) {
+            throw new ValidationException($field, 'upload content is empty');
+        }
+        if ($size < 0) {
+            throw new ValidationException($field, 'upload size is outside the PHP integer range');
+        }
+        if ($size > $limit) {
+            throw new ValidationException($field, "size {$size} exceeds the {$limit} byte limit for {$type} uploads");
+        }
+    }
+
+    /** Проверить имя файла перед отправкой в заголовках и учесть лимит символов MAX. */
     private static function validateUploadFilename(string $filename): void
     {
         if ($filename === '') {
@@ -1297,13 +1336,36 @@ class Bot
                 'must not contain control characters, quotes, or backslashes'
             );
         }
+        $characters = preg_match_all('/./us', $filename);
+        if ($characters === false) {
+            throw new ValidationException('filename', 'must contain valid UTF-8');
+        }
+        if ($characters > self::MAX_UPLOAD_FILENAME_CHARS) {
+            throw new ValidationException('filename', 'must not exceed ' . self::MAX_UPLOAD_FILENAME_CHARS . ' Unicode characters');
+        }
     }
 
-    /** Reject empty or unsafe MIME values before cURL writes multipart headers. */
+    /** Собрать заголовки `multipart`-части в том же виде, в котором их формирует `CURLFile`. */
+    private static function multipartPartHeaders(string $filename, string $mime): string
+    {
+        return "Content-Disposition: form-data; name=\"data\"; filename=\"{$filename}\"\r\n"
+            . "Content-Type: {$mime}\r\n\r\n";
+    }
+
+    /** Проверить байтовый размер заголовков части с учётом длины имени файла и MIME. */
+    private static function validateMultipartPartHeaders(string $headers): void
+    {
+        if (strlen($headers) > self::MAX_MULTIPART_PART_HEADER_BYTES) {
+            throw new ValidationException('filename', 'multipart part headers exceed '
+                . self::MAX_MULTIPART_PART_HEADER_BYTES . ' bytes; shorten the filename or MIME type');
+        }
+    }
+
+    /** Отклонить неподходящий MIME до формирования заголовков части. */
     private static function validateUploadMime(string $mime): void
     {
         $pattern = '~^[A-Za-z0-9][A-Za-z0-9!#$&^_.+\-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+\-]*(?:\s*;\s*[^;\x00-\x1F\x7F]+)*$~D';
-        if (preg_match($pattern, $mime) !== 1) {
+        if (preg_match('/[\x00-\x1F\x7F]/', $mime) === 1 || preg_match($pattern, $mime) !== 1) {
             throw new ValidationException('mime', 'must be a valid MIME type without control characters');
         }
     }
@@ -1329,7 +1391,7 @@ class Bot
     /** Reject values outside the four upload types accepted by MAX. */
     private static function validateUploadType(string $type): void
     {
-        if (!in_array($type, [UploadType::IMAGE, UploadType::VIDEO, UploadType::AUDIO, UploadType::FILE], true)) {
+        if (!isset(self::UPLOAD_SIZE_LIMITS[$type])) {
             throw new ValidationException('type', 'must be image, video, audio, or file');
         }
     }

@@ -47,7 +47,7 @@ $dp->onCommand('/menu', function (Context $ctx) {
 $dp->onCallbackPayload('color:red', function (Context $ctx) {
     if ($ctx->update->callback !== null) {
         $answer = new AnswerCallbackBody($ctx->update->callback->callbackId);
-        $answer->notification = 'Ты выбрал красный! 🔴';
+        $answer->message = NewMessageBody::text('Ты выбрал красный! 🔴');
         $ctx->bot->answerCallback($answer);
     }
 });
@@ -55,7 +55,7 @@ $dp->onCallbackPayload('color:red', function (Context $ctx) {
 $dp->onCallbackPayload('color:green', function (Context $ctx) {
     if ($ctx->update->callback !== null) {
         $answer = new AnswerCallbackBody($ctx->update->callback->callbackId);
-        $answer->notification = 'Ты выбрал зелёный! 🟢';
+        $answer->message = NewMessageBody::text('Ты выбрал зелёный! 🟢');
         $ctx->bot->answerCallback($answer);
     }
 });
@@ -63,7 +63,7 @@ $dp->onCallbackPayload('color:green', function (Context $ctx) {
 $dp->onCallbackPayload('color:blue', function (Context $ctx) {
     if ($ctx->update->callback !== null) {
         $answer = new AnswerCallbackBody($ctx->update->callback->callbackId);
-        $answer->notification = 'Ты выбрал синий! 🔵';
+        $answer->message = NewMessageBody::text('Ты выбрал синий! 🔵');
         $ctx->bot->answerCallback($answer);
     }
 });
@@ -72,7 +72,7 @@ $dp->onCallbackPayload('color:blue', function (Context $ctx) {
 $dp->onCallback(function (Context $ctx) {
     if ($ctx->update->callback !== null) {
         $answer = new AnswerCallbackBody($ctx->update->callback->callbackId);
-        $answer->notification = 'Неизвестная кнопка';
+        $answer->message = NewMessageBody::text('Неизвестная кнопка');
         $ctx->bot->answerCallback($answer);
     }
 });

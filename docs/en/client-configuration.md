@@ -12,7 +12,7 @@
 - three attempts for retryable failures, with exponential delay from 1 to 30 seconds;
 - numeric `Retry-After` support on HTTP 429.
 
-POST requests are not retried broadly because they may create duplicates. They are retried only for HTTP 429 and an attachment-not-ready response from message sending. GET, PUT, PATCH, and DELETE may retry transport and 5xx failures.
+To avoid duplicates, POST requests are retried only for HTTP `429`, an `attachment.not.ready` error when sending a message, or transport and `5xx` failures from `POST /uploads`. Requesting a signed upload URL creates no user-visible resource. GET, PUT, PATCH, and DELETE may be retried after transport or `5xx` failures.
 
 ## Builder
 
@@ -31,6 +31,10 @@ $bot = Bot::builder($token)
 ```
 
 Timeouts must be positive, and retry policy must allow at least one attempt. `RateLimitConfig::disabled()` is intended for deterministic loopback mocks or a gateway that enforces equivalent limits, not for bypassing MAX production limits.
+
+## Client identification
+
+Bot API requests send `X-Max-Client-Name: maxoxide-php`, `X-Max-Client-Version` with the SDK version, and `X-Max-Client-Runtime: php/<os-family>-<architecture>`. Use `clientTelemetry($name, $version, $runtime)` on the builder to override them or `disableClientTelemetry()` to omit them. Values must be non-empty printable ASCII strings. Neither signed uploads nor Digital ID requests receive these headers.
 
 ## TLS
 

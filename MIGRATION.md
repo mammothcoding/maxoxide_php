@@ -1,6 +1,32 @@
-# Migrating from maxoxide-php 2.x to 3.0
+# Переход на maxoxide-php 5.0 / Migrating to maxoxide-php 5.0
 
-## English
+## С 3.x на 5.0
+
+```bash
+composer require mammothcoding/maxoxide:^5.0
+```
+
+Минимальная версия PHP по-прежнему 7.4; нужны `ext-curl` и `ext-json`.
+
+- **`bot_added`.** Текущие события MAX не содержат `user`. В `onBotAdded()` проверяйте `$update->user !== null` перед обращением к идентификатору пользователя. Для реестра чатов используйте `$update->chatId()`: он работает как для актуального, так и для прежнего формата.
+- **Ошибки API.** Если приложение проверяло `!$result->success`, теперь перехватывайте `ApiException`. Верхнеуровневое `success: false` вызывает исключение и при HTTP `2xx`. `getStatus()` возвращает фактический HTTP-статус, `getMaxCode()` — необязательный код MAX. При вызове `addMembers()` дополнительно проверяйте `failedUserIds` и `failedUserDetails` даже в успешном `SimpleResult`.
+- **Сообщения.** `getMessagesWithOptions()` и `getMessagesByIdsWithOptions()` принимают `GetMessagesOptions` с границами `before`/`after` в миллисекундах. Сигнатуры с `from`/`to` сохранены. Если задан `count`, он должен быть от 1 до 100 для всех четырёх методов.
+- **Нажатия кнопок.** Замените `AnswerCallbackBody::$notification` на `$message`. Старое поле отправляется для совместимости. `AnswerCallbackOptions::disableLinkPreview(true)` задаёт параметр запроса для `answerCallbackWithOptions()`.
+- **Вложения.** Данные изображения доступны в `$attachment->photo`, вложенные данные видео и аудио — в `$attachment->media`. Читайте `videoType`, `thumbnail`, `width`, `height`, `duration` или `transcription` на объекте `Attachment`. Старая вложенная форма принимается, а `Attachment::toArray()` возвращает актуальную форму MAX.
+- **Загрузки и идентификация клиента.** Неподходящий размер, пустое содержимое или недопустимое имя вызывают `ValidationException` до передачи данных. `BotBuilder::clientTelemetry()` меняет `X-Max-Client-*`, `disableClientTelemetry()` отключает эти заголовки.
+
+## From 3.x to 5.0
+
+Install `mammothcoding/maxoxide:^5.0`. PHP 7.4 or newer, `ext-curl`, and `ext-json` are still required.
+
+- **`bot_added`.** Current MAX events omit `user`. Check `$update->user !== null` before dereferencing it. `chatId()` works with both formats.
+- **API failures.** Catch `ApiException` instead of checking `!$result->success`: top-level `success: false` now throws even with HTTP `2xx`. `getStatus()` returns the actual HTTP status. For `addMembers()`, still inspect `failedUserIds` and `failedUserDetails` on success.
+- **Messages.** Use `GetMessagesOptions` with `getMessagesWithOptions()` or `getMessagesByIdsWithOptions()` for `before`/`after` Unix timestamps in milliseconds. Existing `from`/`to` methods are retained. The optional `count` is validated as 1–100 in all four methods.
+- **Callbacks.** Prefer `AnswerCallbackBody::$message` to deprecated `$notification`. To set the query flag, use `answerCallbackWithOptions()` and `AnswerCallbackOptions::disableLinkPreview(true)`.
+- **Attachments.** Read typed image data from `$attachment->photo` and video/audio payloads from `$attachment->media`. Video metadata and audio transcription are on `Attachment`. Legacy payloads remain readable; `Attachment::toArray()` emits the current MAX shape.
+- **Uploads and client identification.** Empty, oversized, or invalid upload input can now throw `ValidationException` before the transfer. Customize or opt out of `X-Max-Client-*` with `BotBuilder::clientTelemetry()` or `disableClientTelemetry()`.
+
+## From 2.x to 3.0 (English)
 
 Version 3.0 intentionally removes obsolete compatibility APIs, validates configuration before I/O, and introduces specialized exceptions. PHP 7.4 remains the minimum version; `ext-curl` and `ext-json` are required.
 
@@ -87,9 +113,9 @@ The PHP dispatcher remains synchronous and sequential. Rust-specific concurrency
 - `WebhookReceiver` now validates a bounded body, compares secret digests in constant time, requires an object JSON payload, and maps failures to explicit HTTP statuses.
 - `MiniAppValidator` adds strict init-data and `requestContact()` verification.
 - `DigitalIdClient` is an experimental partner client with separate credentials and network settings.
-- Comments are typed but remain experimental while MAX marks the endpoints temporarily unavailable.
+- Comments were introduced as an experimental typed API in 3.0 and are treated as active in 5.0.
 
-## Русский
+## С 2.x на 3.0
 
 Версия 3.0 намеренно удаляет устаревшие compatibility APIs, проверяет конфигурацию до I/O и вводит специализированные exceptions. Минимальной версией остаётся PHP 7.4; обязательны `ext-curl` и `ext-json`.
 
@@ -176,4 +202,4 @@ PHP dispatcher остаётся синхронным и последовател
 - `WebhookReceiver` теперь проверяет bounded body, сравнивает secret digests в constant time, требует object JSON payload и отображает failures в явные HTTP statuses.
 - `MiniAppValidator` добавляет строгую проверку init data и `requestContact()`.
 - `DigitalIdClient` является экспериментальным partner client с отдельными credentials и network settings.
-- Comments типизированы, но остаются experimental, пока MAX помечает endpoints временно недоступными.
+- В 3.0 добавлен экспериментальный типизированный API комментариев; в 5.0 он считается действующим.

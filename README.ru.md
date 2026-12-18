@@ -7,12 +7,12 @@
 
 Ориентированный на production синхронный PHP SDK для Bot API [мессенджера MAX](https://max.ru).
 
-[English README](README.md) | [Русские руководства](docs/ru/README.md) | [English guides](docs/en/README.md) | [Поддержка API](API_SUPPORT.md) | [Миграция на v3](MIGRATION.md)
+[English README](README.md) | [Русские руководства](docs/ru/README.md) | [English guides](docs/en/README.md) | [Поддержка API](API_SUPPORT.md) | [Переход на v5](MIGRATION.md)
 
 ## Установка
 
 ```bash
-composer require mammothcoding/maxoxide:^3.0
+composer require mammothcoding/maxoxide:^5.0
 ```
 
 Требуются PHP 7.4+, `ext-curl` и `ext-json`. У пакета нет сторонних runtime-зависимостей.
@@ -50,8 +50,9 @@ MAX_BOT_TOKEN=... php examples/echo_bot.php
 ## Возможности
 
 - Типизированные messages, chats, members, callbacks, constructed-message events, comments, subscriptions и uploads.
+- Пагинация сообщений `before`/`after` и типизированные метаданные фото, видео и аудио.
 - Структурированные exceptions с HTTP status, MAX code, bounded raw diagnostics и поддержкой `Retry-After`.
-- Безопасный builder с детерминированным CA trust, timeouts, HTTP/SOCKS proxy, retries, local rate limits и безопасными custom endpoints.
+- Настройка сертификатов, тайм-аутов, прокси HTTP/SOCKS, повторов запросов, локальных лимитов и базового URL; идентификацию SDK можно отключить.
 - File-backed multipart и resumable `Content-Range` uploads с повтором активного chunk, progress и cancellation.
 - Точный разбор команд, составные filters, middleware, state по имени класса, scheduled tasks и cooperative shutdown.
 - Bounded plain-PHP webhook receiver с constant-time проверкой secret.
@@ -96,7 +97,7 @@ php examples/<name>.php
 - `chatId` обозначает конкретный диалог/группу/канал, а `userId` — глобального пользователя MAX.
 - Никогда не передавайте bot token в query parameter. maxoxide-php использует заголовок `Authorization`.
 - Не отключайте TLS verification. Managed client включает требуемый Russian trust root.
-- Comments типизированы, но сейчас MAX помечает все пять методов временно недоступными.
+- MAX ограничивает доступ к `addMembers()`. Обрабатывайте ошибки доступа и отказы для отдельных пользователей.
 - Digital ID является экспериментальной партнёрской интеграцией без проверки на live service. Перед production сверьте endpoint, authorization и caller-owned models с актуальной onboarding-документацией.
 
 Перед production-развёртыванием прочитайте [SECURITY.md](SECURITY.md), [API_SUPPORT.md](API_SUPPORT.md) и [CHANGELOG.md](CHANGELOG.md).

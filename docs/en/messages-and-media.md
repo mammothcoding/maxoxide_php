@@ -22,6 +22,19 @@ $bot->sendMessageToChatWithOptions(
 );
 ```
 
+To answer a callback with a replacement message, use `AnswerCallbackBody::$message`. The old `$notification` is deprecated but still serialized. `answerCallbackWithOptions()` takes `AnswerCallbackOptions::disableLinkPreview(true)` and sends the flag as a `POST /answers` query parameter.
+
+## Message pagination
+
+```php
+use Maxoxide\GetMessagesOptions;
+
+$page = $bot->getMessagesWithOptions($chatId, new GetMessagesOptions(50, $before, $after));
+$selected = $bot->getMessagesByIdsWithOptions([$messageId]);
+```
+
+The optional `count` is 1–100; `before` and `after` are non-negative Unix timestamps in milliseconds. The original methods still accept `from`/`to`.
+
 ## Formatting and links
 
 ```php
@@ -41,6 +54,8 @@ $bot->sendMessageToChat(
 Escape untrusted values before inserting them into HTML. `withForwardFrom()` creates a forward link. Comments support reply links only and reject forwards.
 
 MAX limits message and comment text to 4000 Unicode characters. Request models validate this before I/O. `sendLongTextToChat()` and `sendLongFormattedTextToChat()` split at Unicode character boundaries and return every sent `Message` in order.
+
+`withNotify(false)` suppresses standard push notifications in dialogs and groups. For channels, MAX accepts only `true` or omission. Exact behavior varies by MAX client; the SDK does not infer a chat's type from its ID.
 
 ## Keyboards
 
@@ -78,6 +93,14 @@ Button factories cover callback, link, message, open app, clipboard, contact, ge
 
 Payload validation catches missing tokens/URLs, empty sticker codes, invalid coordinates, and invalid keyboards. Unknown incoming attachment payloads retain raw data where possible.
 
+## Incoming media
+
+- Image attachments expose `PhotoAttachmentPayload` as `$attachment->photo`.
+- Video and audio expose `MediaAttachmentPayload` as `$attachment->media`, including `url`, `token`, and `extra` with unknown nested payload fields.
+- `thumbnail`, `width`, `height`, `duration`, and `videoType` belong to video attachments; `transcription` belongs to audio. `VideoType::REGULAR` and `VideoType::VIDEO_MESSAGE` represent regular and round video. Unknown values remain strings.
+
+Both the current and legacy nested metadata formats are accepted. When the same metadata is present in both locations, the top-level value wins. Use `Attachment::toArray()` for the MAX format; `Attachment::$payload` remains an associative array for existing code.
+
 ## File upload
 
 `uploadFile()` passes a `CURLFile` to ext-cURL and does not first read the complete file into a PHP string:
@@ -94,6 +117,8 @@ $token = $bot->uploadFile(
 ```
 
 `uploadBytes()` is intentionally memory-backed because the caller already owns the string.
+
+Upload helpers reject empty content and check the decimal limits before requesting a URL: 50 MB for images, 250 MB for video, 256 MB for audio, and 4 GB for files. Filenames must be valid UTF-8 with at most 255 Unicode characters. Multipart headers for the part are limited to 512 bytes, so the byte budget for the filename depends on its UTF-8 length and the MIME type. For disk files, the multipart-only limit is checked after MAX indicates whether the upload is resumable.
 
 ## Resumable upload
 
@@ -134,4 +159,4 @@ See [`examples/media_bot.php`](../../examples/media_bot.php) and [`examples/resu
 
 ## Comments
 
-The five typed methods are `getComments()`, `getComment()`, `createComment()`, `editComment()`, and `deleteComment()`. MAX currently labels all of them temporarily unavailable. Treat them as an experimental contract, handle API failures, and do not make a critical production workflow depend on their availability.
+The five typed methods are `getComments()`, `getComment()`, `createComment()`, `editComment()`, and `deleteComment()`. The bot needs access to the channel and the required administrator permissions. Register `onCommentCreated()`, `onCommentEdited()`, or `onCommentRemoved()` to receive the corresponding updates.
